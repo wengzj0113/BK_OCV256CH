@@ -151,7 +151,9 @@ Public Class MDIForm
 
     Private Sub ManualTestToolStripMenuItem_Click(sender As Object, e As EventArgs) Handles ManualTestToolStripMenuItem.Click
         If Not AuthorizationService.RequireAuthenticatedUser(Me) Then Return
-        Using manualForm As New FrmManualTest()
+        Dim testPage = MdiChildren.OfType(Of frmTest)().FirstOrDefault(Function(page) Not page.IsDisposed)
+        Dim debugMode As Boolean = testPage IsNot Nothing AndAlso testPage.IsDebugModeEnabled()
+        Using manualForm As New FrmManualTest(debugMode)
             manualForm.ShowDialog(Me)
         End Using
     End Sub
@@ -920,7 +922,7 @@ Public Class MDIForm
             AppendStartupFailure(message, result, "PLC", FormatPlcDisplayName())
         End If
         If result.MesChecked AndAlso result.Mes <> 1 Then
-            AppendStartupFailure(message, result, "MES", "MES（" & DisplayOrDefault(Initsetting.MesApiAddress, "地址未配置") & "）")
+            AppendStartupFailure(message, result, "MES", "MES")
         End If
 
         message.AppendLine()

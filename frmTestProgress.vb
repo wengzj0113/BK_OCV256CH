@@ -34,6 +34,7 @@ Public Partial Class frmTestProgress
         If snapshot.EstimatedRemaining.HasValue Then
             lblProgressEta.Text = "剩余 " & FormatTime(snapshot.EstimatedRemaining.Value)
         ElseIf snapshot.Stage = TestProgressStage.Idle OrElse
+               snapshot.Stage = TestProgressStage.WaitingForRetestDecision OrElse
                snapshot.Stage = TestProgressStage.Completed OrElse
                snapshot.Stage = TestProgressStage.Failed OrElse
                snapshot.Stage = TestProgressStage.Canceled Then
@@ -111,6 +112,8 @@ Public Partial Class frmTestProgress
                 Return "正在测试"
             Case TestProgressStage.CollectingResults
                 Return "读取测试结果"
+            Case TestProgressStage.WaitingForRetestDecision
+                Return "等待复测判定"
             Case TestProgressStage.Saving
                 Return "保存测试结果"
             Case TestProgressStage.Uploading

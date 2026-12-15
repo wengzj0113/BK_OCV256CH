@@ -30,6 +30,10 @@ Module Module1
     Public Const DefaultRetest3562BaudRate As Integer = 9600
     Public Const DefaultTemperatureBaudRate As Integer = 9600
     Public Const DefaultIoCardBaudRate As Integer = 115200
+    Public Const DefaultMesDatabaseServer As String = "192.168.6.100"
+    Public Const DefaultMesDatabaseName As String = "ZBakCellData"
+    Public Const DefaultMesDatabaseUser As String = "sa"
+    Public Const DefaultMesDatabasePassword As String = "hzkk,1234"
     Public Const PlcPortLogicalName As String = "serialPortPLC"
     Public Const ScannerPortLogicalName As String = "serialPortTPM"
     Public CommunicationCounts As Integer
@@ -141,6 +145,12 @@ Module Module1
         Dim MesApiAddress As String 'MES API 地址
         Dim EquipPC_ID As String 'MES 设备电脑 ID (R2-09)
         Dim EquipPC_Password As String 'MES 设备电脑密码 (R2-09,不再源码硬编码)
+        'MES SQL Server 连接参数（追加字段，兼容旧配置文件）
+        Dim MesDatabaseServer As String
+        Dim MesDatabaseName As String
+        Dim MesDatabaseUser As String
+        Dim MesDatabasePassword As String
+        Dim MesDatabaseAutoUpload As Boolean
         '当前操作员
         Dim curOperator As String '当前操作员
         '校准模块阻值
@@ -835,30 +845,17 @@ Loop_Begin:
     Public Sub ParseBuffer1(ByVal port As Integer, ByVal buffer As FByteArrBuild, ByRef PointPos As Integer)
 
     End Sub
-    ''' <summary>
-    ''' 检查 MES API 是否可达
-    ''' </summary>
-    ''' <returns>1 = 可达，-1 = 不可达</returns>
-    Public Function CheckTcp_MES() As Short
-        Dim mesUrl As String = If(String.IsNullOrWhiteSpace(Initsetting.MesApiAddress),
-                                  "http://127.0.0.1/api/save",
-                                  Initsetting.MesApiAddress.Trim())
-        Try
-            Dim request As HttpWebRequest = CType(WebRequest.Create(mesUrl), HttpWebRequest)
-            request.Method = "GET"
-            request.Timeout = 3000
-            request.ReadWriteTimeout = 3000
-            Using response As HttpWebResponse = CType(request.GetResponse(), HttpWebResponse)
-                CheckTcp_MES = If(CInt(response.StatusCode) < 400, CType(1, Short), CType(-1, Short))
-            End Using
-        Catch ex As WebException
-            'HTTP 4xx/5xx 说明服务可达,但接口不可用,不能显示为 MES 已连接。
-            CheckTcp_MES = -1
-        Catch ex As Exception
-            CheckTcp_MES = -1
-        End Try
-        Return CheckTcp_MES
-    End Function
+    Friend Sub CheckMesApi(address As String)
+        Dim request As HttpWebRequest = CType(WebRequest.Create(address), HttpWebRequest)
+        request.Method = "GET"
+        request.Timeout = 3000
+        request.ReadWriteTimeout = 3000
+        Using response As HttpWebResponse = CType(request.GetResponse(), HttpWebResponse)
+            If CInt(response.StatusCode) >= 400 Then
+                Throw New InvalidOperationException("HTTP " & CInt(response.StatusCode).ToString())
+            End If
+        End Using
+    End Sub
     Public Function CheckTcp_SCM() As Short
         '**************************
         '检查单片机TcpIp是否可用
@@ -1156,6 +1153,12 @@ Loop_Begin:
         'NTC 温度采集模块串口参数（追加字段，兼容旧配置文件）
         BW.Write(settings.TemperatureComPort)
         BW.Write(DefaultTemperatureBaudRate)
+        'MES SQL Server 配置（追加到文件末尾，保持既有 Initset.set 字段顺序）
+        BW.Write(If(settings.MesDatabaseServer, DefaultMesDatabaseServer))
+        BW.Write(If(settings.MesDatabaseName, DefaultMesDatabaseName))
+        BW.Write(If(settings.MesDatabaseUser, DefaultMesDatabaseUser))
+        BW.Write(If(settings.MesDatabasePassword, DefaultMesDatabasePassword))
+        BW.Write(settings.MesDatabaseAutoUpload)
 
         'close
         BW.Close()
@@ -1180,6 +1183,11 @@ Loop_Begin:
         '读初始化文件---------------
         Initsetting.TemperatureComPort = 0
         Initsetting.TemperatureComRate = DefaultTemperatureBaudRate
+        Initsetting.MesDatabaseServer = DefaultMesDatabaseServer
+        Initsetting.MesDatabaseName = DefaultMesDatabaseName
+        Initsetting.MesDatabaseUser = DefaultMesDatabaseUser
+        Initsetting.MesDatabasePassword = DefaultMesDatabasePassword
+        Initsetting.MesDatabaseAutoUpload = True
         Initsetting.ScanerRate = DefaultScannerBaudRate
         Initsetting.IORate = DefaultIoCardBaudRate
         Initsetting.ReRate = DefaultMain3562BaudRate
@@ -1372,6 +1380,11 @@ Loop_Begin:
         Else
             Initsetting.TemperatureComRate = DefaultTemperatureBaudRate
         End If
+        Initsetting.MesDatabaseServer = ReadOptionalSettingString(BR, FS, DefaultMesDatabaseServer)
+        Initsetting.MesDatabaseName = ReadOptionalSettingString(BR, FS, DefaultMesDatabaseName)
+        Initsetting.MesDatabaseUser = ReadOptionalSettingString(BR, FS, DefaultMesDatabaseUser)
+        Initsetting.MesDatabasePassword = ReadOptionalSettingString(BR, FS, DefaultMesDatabasePassword)
+        If FS.Position < FS.Length Then Initsetting.MesDatabaseAutoUpload = BR.ReadBoolean()
         '旧配置仍按原二进制布局读取；串口波特率统一使用设备协议固定值。
         Initsetting.ScanerRate = DefaultScannerBaudRate
         Initsetting.IORate = DefaultIoCardBaudRate

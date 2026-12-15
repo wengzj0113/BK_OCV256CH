@@ -140,21 +140,44 @@ Public Class OcvDataService
     Public Function SaveTestResults(ByVal testTaskId As Long,
                                     ByVal stageTestTime As DateTime,
                                     ByVal results As IEnumerable(Of OcvTestResultInput)) As DataTable
+        Return SaveResults(testTaskId, stageTestTime, results, Nothing)
+    End Function
+
+    Friend Sub SaveTestResultsForMes(ByVal testTaskId As Long,
+                                   ByVal stageTestTime As DateTime,
+                                   ByVal results As IEnumerable(Of OcvTestResultInput),
+                                   ByVal batch As MesGradeBatch)
+        SaveResults(testTaskId, stageTestTime, results, batch)
+    End Sub
+
+    Private Function SaveResults(testTaskId As Long, stageTestTime As DateTime,
+                                 results As IEnumerable(Of OcvTestResultInput), batch As MesGradeBatch) As DataTable
+        Dim resultTable As DataTable = BuildTestResultTable(results)
         Using connection As New SqlConnection(connectionString)
             connection.Open()
-            Using command As SqlCommand = CreateStoredProcedureCommand(connection, "dbo.usp_SaveTestResults")
-                command.Parameters.Add("@TestTaskId", SqlDbType.BigInt).Value = testTaskId
-                command.Parameters.Add("@StageTestTime", SqlDbType.DateTime2).Value = stageTestTime
-                Dim resultTable As DataTable = BuildTestResultTable(results)
-                AddStructuredParameter(command, "@Results", "dbo.TestResultInputType", resultTable)
-                Try
-                    Return ExecuteDataTable(command)
-                Catch ex As SqlException When ex.Errors.Cast(Of SqlError)().Any(Function(item) item.Number = 8115)
-                    Dim detail As String = DescribeTestResultNumericOverflow(connection, resultTable)
-                    Throw New InvalidOperationException("测试结果入库数值溢出（@Results → dbo.TestResultInputType）：" &
-                                                        detail & Environment.NewLine & ex.Message, ex)
-                End Try
-            End Using
+            Try
+                Using transaction As SqlTransaction = If(batch Is Nothing, Nothing, connection.BeginTransaction())
+                    Dim saved As DataTable
+                    Using command As SqlCommand = CreateStoredProcedureCommand(connection, "dbo.usp_SaveTestResults")
+                        command.Transaction = transaction
+                        command.Parameters.Add("@TestTaskId", SqlDbType.BigInt).Value = testTaskId
+                        command.Parameters.Add("@StageTestTime", SqlDbType.DateTime2).Value = stageTestTime
+                        AddStructuredParameter(command, "@Results", "dbo.TestResultInputType", resultTable)
+                        saved = ExecuteDataTable(command)
+                    End Using
+                    If batch IsNot Nothing Then
+                        Dim payload As String = Newtonsoft.Json.JsonConvert.SerializeObject(batch)
+                        EnqueueUpload(connection, transaction, MesDatabaseService.UploadType & ":" & testTaskId,
+                                      MesDatabaseService.UploadType, batch.TrayCode, payload, testTaskId)
+                        transaction.Commit()
+                    End If
+                    Return saved
+                End Using
+            Catch ex As SqlException When ex.Errors.Cast(Of SqlError)().Any(Function(item) item.Number = 8115)
+                Dim detail As String = DescribeTestResultNumericOverflow(connection, resultTable)
+                Throw New InvalidOperationException("测试结果入库数值溢出（@Results → dbo.TestResultInputType）：" &
+                                                    detail & Environment.NewLine & ex.Message, ex)
+            End Try
         End Using
     End Function
 
@@ -291,14 +314,41 @@ Public Class OcvDataService
                                   Optional ByVal testTaskId As Long? = Nothing) As DataTable
         Using connection As New SqlConnection(connectionString)
             connection.Open()
-            Using command As SqlCommand = CreateStoredProcedureCommand(connection, "dbo.usp_EnqueueUpload")
-                AddParameter(command, "@IdempotencyKey", SqlDbType.NVarChar, 200, idempotencyKey)
-                AddParameter(command, "@UploadType", SqlDbType.NVarChar, 50, uploadType)
-                AddParameter(command, "@BusinessKey", SqlDbType.NVarChar, 200, businessKey)
-                AddParameter(command, "@TestTaskId", SqlDbType.BigInt, testTaskId)
-                AddParameter(command, "@PayloadJson", SqlDbType.NVarChar, -1, payloadJson)
-                Return ExecuteDataTable(command)
-            End Using
+            Return EnqueueUpload(connection, Nothing, idempotencyKey, uploadType, businessKey, payloadJson, testTaskId)
+        End Using
+    End Function
+
+    Private Shared Function EnqueueUpload(connection As SqlConnection, transaction As SqlTransaction,
+                                          idempotencyKey As String, uploadType As String, businessKey As String,
+                                          payloadJson As String, testTaskId As Long?) As DataTable
+        Using command As SqlCommand = CreateStoredProcedureCommand(connection, "dbo.usp_EnqueueUpload")
+            command.Transaction = transaction
+            AddParameter(command, "@IdempotencyKey", SqlDbType.NVarChar, 200, idempotencyKey)
+            AddParameter(command, "@UploadType", SqlDbType.NVarChar, 50, uploadType)
+            AddParameter(command, "@BusinessKey", SqlDbType.NVarChar, 200, businessKey)
+            AddParameter(command, "@TestTaskId", SqlDbType.BigInt, testTaskId)
+            AddParameter(command, "@PayloadJson", SqlDbType.NVarChar, -1, payloadJson)
+            Return ExecuteDataTable(command)
+        End Using
+    End Function
+
+    Friend Function ClaimNextMesGradeUpload() As DataTable
+        '始终先处理最早的记录，防止较早的失败结果在重试时覆盖本机较新的结果。
+        Const sql As String =
+            "WITH FirstUpload AS (" &
+            " SELECT TOP (1) * FROM dbo.UploadOutbox WITH (UPDLOCK, HOLDLOCK)" &
+            " WHERE UploadType = @UploadType AND Status IN (N'Pending', N'Failed', N'Uploading')" &
+            " ORDER BY UploadOutboxId" &
+            ") UPDATE FirstUpload SET Status = N'Uploading', LockedBy = @LockedBy," &
+            " LockedAt = SYSDATETIME(), UpdatedAt = SYSDATETIME()" &
+            " OUTPUT inserted.UploadOutboxId, inserted.PayloadJson" &
+            " WHERE NextRetryAt <= SYSDATETIME()" &
+            " AND (Status <> N'Uploading' OR LockedAt IS NULL OR LockedAt < DATEADD(minute, -5, SYSDATETIME()));"
+        Using connection As New SqlConnection(connectionString), command As New SqlCommand(sql, connection)
+            connection.Open()
+            AddParameter(command, "@UploadType", SqlDbType.NVarChar, 50, MesDatabaseService.UploadType)
+            AddParameter(command, "@LockedBy", SqlDbType.NVarChar, 100, Environment.MachineName)
+            Return ExecuteDataTable(command)
         End Using
     End Function
 

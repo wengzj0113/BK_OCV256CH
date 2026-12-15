@@ -31,6 +31,7 @@ Public Class frmTest
     Public fixtureClose As Boolean
     Private WithEvents timer3 As New Timer()
     Private WithEvents temperatureTimer As New Timer()
+    Private WithEvents mesDatabaseTimer As New Timer(5000)
     Private temperatureModuleClient As NtcTemperatureModuleClient
     Private timer3PollBusy As Integer
     Private temperaturePollBusy As Integer
@@ -254,6 +255,7 @@ Public Class frmTest
 
         temperatureTimer.Interval = 5000
         temperatureTimer.Start()
+        mesDatabaseTimer.Start()
         AppLog.Write("Temperature", "NTC polling timer started: COM" & (Initsetting.TemperatureComPort + 1).ToString() & ", interval=5000 ms.")
     End Sub
 
@@ -875,7 +877,11 @@ Public Class frmTest
             ' 记录日志
             LogRun(logFilePath, strTrayNo, "测试结束")
             testProgressState.Advance(runChannels.Count, Nothing, "测量结果已完成，正在保存...")
-            PublishTestProgress(TestProgressStage.Saving, "正在保存测试结果到 OCV_DATA...", 82)
+            If automaticMode Then
+                PublishTestProgress(TestProgressStage.CollectingResults, "正在整理本轮测量结果...", 82)
+            Else
+                PublishTestProgress(TestProgressStage.Saving, "正在保存测试结果到 OCV_DATA...", 82)
+            End If
             '设置电池的测试结果：OK或者NG'设定结果数组中的各个点位的测试结果， 分三种情况
             '1）全测，遍历所有的点位，逐个判断进行设定；(1,2合并，都作为选定的部分）
             '2）部分测：只对选定的部分进行判断；
@@ -929,7 +935,7 @@ Public Class frmTest
                     End Try
                 End If
             Else
-                PublishTestProgress(TestProgressStage.Saving, "本轮结果已保存，等待最终复测判定...", 92)
+                PublishTestProgress(TestProgressStage.WaitingForRetestDecision, "本轮测量完成，等待复测判定", 92)
             End If
             If Not automaticMode Then
                 PublishTestProgress(TestProgressStage.Uploading,
@@ -970,7 +976,13 @@ Public Class frmTest
             End If
         End If
 exit_sub:
-        StopTestProgressIfNeeded()
+        If automaticFailure IsNot Nothing AndAlso testProgressState.IsInProgress Then
+            If TypeOf automaticFailure Is OperationCanceledException Then
+                CancelTestProgress("测试已停止")
+            Else
+                FailTestProgress(automaticFailure.Message)
+            End If
+        End If
         testingChannelNumbers.Clear()
         RefreshChannelOverview()
         currentTestChannels = Nothing
@@ -1027,7 +1039,8 @@ exit_sub:
         Return Convert.ToInt64(table.Rows(0)("TestTaskId"))
     End Function
 
-    Private Sub SaveOcvDataTestResults(ByVal testTaskId As Long?, ByVal testType As Integer, ByVal stageTestTime As DateTime)
+    Private Sub SaveOcvDataTestResults(ByVal testTaskId As Long?, ByVal testType As Integer, ByVal stageTestTime As DateTime,
+                                       Optional ByVal trayCodeOverride As String = Nothing)
         If Not testTaskId.HasValue Then
             Return
         End If
@@ -1061,8 +1074,15 @@ exit_sub:
             })
         Next
 
-        Dim service As New OcvDataService()
-        service.SaveTestResults(testTaskId.Value, stageTestTime, results)
+        Using service As New OcvDataService()
+            If activeTrayDebugMode OrElse Not Initsetting.MesDatabaseAutoUpload Then
+                service.SaveTestResults(testTaskId.Value, stageTestTime, results)
+                Return
+            End If
+
+            Dim batch = MesGradeBatch.FromResults(If(trayCodeOverride, txtTray.Text), GetOcvStageCode(), results)
+            service.SaveTestResultsForMes(testTaskId.Value, stageTestTime, results, batch)
+        End Using
     End Sub
 
     Private Sub CompleteOcvDataTestTaskSafely(ByVal testTaskId As Long?,
@@ -1565,7 +1585,11 @@ exit_sub:
         haveNgPoint = False
         currentTestChannels = Nothing
         lastTestSelection = Nothing
-        ResetTestProgressDisplay()
+        If testProgressState.IsInProgress Then
+            CancelTestProgress("测试已停止")
+        Else
+            ResetTestProgressDisplay()
+        End If
         SetStopRequested(False)
         UpdateTestModeVisuals()
     End Sub
@@ -1841,9 +1865,12 @@ exit_sub:
         End If
 
         Dim trayCells As DataTable
-        Using service As New OcvDataService()
-            trayCells = service.GetTrayCellsByTrayCode(normalizedCode)
-        End Using
+        Try
+            Dim service As New MesDatabaseService(Initsetting)
+            trayCells = service.GetTrayCells(normalizedCode)
+        Catch ex As Exception
+            Throw New InvalidOperationException("读取 MES 托盘明细失败：" & ex.Message, ex)
+        End Try
         Dim plan As TrayTestPlan
         Try
             plan = TrayTestPreparation.Prepare(trayCells, channelsForPreparation, automaticMode)
@@ -1977,6 +2004,10 @@ exit_sub:
     End Sub
     Private Sub timer3_Elapsed(sender As Object, e As ElapsedEventArgs) Handles timer3.Elapsed
         '新系统不再轮询控制板的 JIG/IO 状态；线路温度由 temperatureTimer 单独采集。
+    End Sub
+
+    Private Sub mesDatabaseTimer_Elapsed(sender As Object, e As ElapsedEventArgs) Handles mesDatabaseTimer.Elapsed
+        MesDatabaseService.SendPending()
     End Sub
 
     Private Sub temperatureTimer_Elapsed(sender As Object, e As ElapsedEventArgs) Handles temperatureTimer.Elapsed
@@ -2576,6 +2607,7 @@ exit_sub:
     End Sub
 
     Private Sub frmTest_FormClosed(sender As Object, e As FormClosedEventArgs) Handles MyBase.FormClosed
+        mesDatabaseTimer.Dispose()
         If testProgressDialog IsNot Nothing AndAlso Not testProgressDialog.IsDisposed Then
             testProgressDialog.CloseForOwner()
         End If
@@ -3086,9 +3118,10 @@ exit_sub:
         Dim ocvTestTaskId As Long? = Nothing
         Try
             '自动流程的初测和复测只产生内存中的最终结果；此处统一创建并完成唯一的最终 OCV_DATA 任务。
+            PublishTestProgress(TestProgressStage.Saving, "正在保存最终结果到 OCV_DATA...", 95)
             currentTestChannels = resultChannels
             ocvTestTaskId = CreateOcvDataTestTask(1, cycle.TrayCode)
-            SaveOcvDataTestResults(ocvTestTaskId, 1, DateTime.Now)
+            SaveOcvDataTestResults(ocvTestTaskId, 1, DateTime.Now, cycle.TrayCode)
             SaveTestDataLocalFile(RecieveData, cycle.TrayCode)
             CompleteOcvDataTestTaskStrict(ocvTestTaskId.Value, "Completed", Nothing)
             BusinessLogService.Write("操作", "成功", "测试结果保存完成", cycle.TrayCode, "自动测试最终结果已保存到 OCV_DATA 和本地文件。", String.Format("OCV_DATA任务号={0}；通道数={1}；复测轮数={2}", ocvTestTaskId.Value, resultChannels.Count, cycle.CurrentRetestRound), "测试结果保存")
@@ -3110,7 +3143,7 @@ exit_sub:
                 AppLog.Write("MES", "自动流程后台上传启动失败：" & uploadError.ToString())
             End Try
         End If
-        CompleteTestProgress("测试完成")
+        CompleteTestProgress("测试完成", keepVisible:=True)
         Return True
     End Function
 
@@ -3237,6 +3270,9 @@ exit_sub:
                                      System.Diagnostics.Debug.WriteLine("Automatic event log queue is full or closing.")
                                  End If
                                  PrependEventLogLine(eventLine)
+                                 If testProgressState.IsInProgress AndAlso eventText.StartsWith("自动流程异常：", StringComparison.Ordinal) Then
+                                     FailTestProgress(eventText)
+                                 End If
                                  If eventText = "设备已复位，等待下一托盘" OrElse
                                     eventText = "自动测试已手动停止，本托盘流程已复位，等待新托盘" OrElse
                                     eventText.StartsWith("自动流程异常：", StringComparison.Ordinal) Then
@@ -4110,13 +4146,13 @@ exit_sub:
         ApplyTestProgressSnapshot(testProgressState.CreateSnapshot())
     End Sub
 
-    Private Sub CompleteTestProgress(message As String)
+    Private Sub CompleteTestProgress(message As String, Optional keepVisible As Boolean = False)
         testProgressState.Complete(message)
         TimerTestProgress.Stop()
         ApplyTestProgressSnapshot(testProgressState.CreateSnapshot())
         If testProgressDialog IsNot Nothing AndAlso Not testProgressDialog.IsDisposed Then
             testProgressDialog.MarkCompleted(message)
-            testProgressDialog.Hide()
+            If Not keepVisible Then testProgressDialog.Hide()
         End If
     End Sub
 
@@ -4126,19 +4162,6 @@ exit_sub:
         ApplyTestProgressSnapshot(testProgressState.CreateSnapshot())
         If testProgressDialog IsNot Nothing AndAlso Not testProgressDialog.IsDisposed Then
             testProgressDialog.MarkFailed(message)
-        End If
-    End Sub
-
-    Private Sub StopTestProgressIfNeeded()
-        Dim snapshot As TestProgressSnapshot = testProgressState.CreateSnapshot()
-        If snapshot.Stage <> TestProgressStage.Idle AndAlso
-           snapshot.Stage <> TestProgressStage.Completed AndAlso
-           snapshot.Stage <> TestProgressStage.Failed AndAlso
-           snapshot.Stage <> TestProgressStage.Canceled Then
-            FailTestProgress("测试流程已停止")
-        Else
-            TimerTestProgress.Stop()
-            ApplyTestProgressSnapshot(snapshot)
         End If
     End Sub
 
@@ -4194,6 +4217,8 @@ exit_sub:
             statusText = "测试完成"
         ElseIf snapshot.Stage = TestProgressStage.Failed Then
             statusText = "测试失败"
+        ElseIf snapshot.Stage = TestProgressStage.WaitingForRetestDecision OrElse snapshot.Stage = TestProgressStage.Canceled Then
+            statusText = snapshot.Message
         Else
             statusText = "测试中"
         End If

@@ -10,7 +10,7 @@ Partial Public Class FrmManualTest
 
     Private Sub TrayCodeChanged(sender As Object, e As EventArgs) Handles txtTrayCode.TextChanged
         preparedBarcodePlan = Nothing
-        lblBarcodeStatus.Text = "请获取当前托盘的电芯条码"
+        If Not debugMode Then lblBarcodeStatus.Text = "请获取当前托盘的电芯条码"
     End Sub
 
     Private Sub TrayCodeKeyDown(sender As Object, e As KeyEventArgs) Handles txtTrayCode.KeyDown
@@ -31,25 +31,21 @@ Partial Public Class FrmManualTest
     End Function
 
     Private Async Sub GetManualBarcodes(sender As Object, e As EventArgs) Handles btnGetBarcode.Click
-        If Not CanStartManualOperation() Then Return
+        If debugMode OrElse Not CanStartManualOperation() Then Return
         Dim tray As String = txtTrayCode.Text.Trim()
-        If tray.Length = 0 OrElse tray.Length > 100 Then
-            MessageBox.Show(Me, "请输入 1–100 个字符的托盘码。", "提示")
+        If tray.Length = 0 OrElse tray.Length > 32 Then
+            MessageBox.Show(Me, "请输入 1–32 个字符的托盘码。", "提示")
             txtTrayCode.Focus()
             Return
         End If
         preparedBarcodePlan = Nothing
         SetTestingState(True, "正在获取电芯条码...")
         Try
-            Dim connection As String = OcvDataService.BuildConnectionString()
-            Dim cells As DataTable = Await Task.Run(Function()
-                                                       Using service As New OcvDataService(connection)
-                                                           Return service.GetTrayCellsByTrayCode(tray)
-                                                       End Using
-                                                   End Function)
+            Dim service As New MesDatabaseService(Initsetting)
+            Dim cells As DataTable = Await Task.Run(Function() service.GetTrayCells(tray))
             preparedBarcodePlan = ManualTestBarcodePlan.Create(tray, cells, DateTime.Now)
             lblBarcodeStatus.Text = String.Format("托盘 {0}：{1} 个电芯码；来源：{2}", tray, preparedBarcodePlan.Codes.Count,
-                                                  If(preparedBarcodePlan.IsSimulated, "模拟（只存本地）", "数据库"))
+                                                  If(preparedBarcodePlan.IsSimulated, "模拟（只存本地）", "MES 数据库"))
             For Each item In channelButtons
                 Dim physical = TrayChannelMapping.ToDeviceChannel(item.Key)
                 Dim code As String = Nothing
@@ -83,12 +79,16 @@ Partial Public Class FrmManualTest
         Dim context As ManualTestRunContext
         Dim connectionString As String
         Try
-            If preparedBarcodePlan Is Nothing OrElse Not String.Equals(preparedBarcodePlan.TrayCode, txtTrayCode.Text.Trim(), StringComparison.Ordinal) Then
+            Dim barcodePlan As ManualTestBarcodePlan = preparedBarcodePlan
+            Dim startedAt As DateTime = DateTime.Now
+            If debugMode Then
+                barcodePlan = ManualTestBarcodePlan.CreateDebug(startedAt)
+            ElseIf barcodePlan Is Nothing OrElse Not String.Equals(barcodePlan.TrayCode, txtTrayCode.Text.Trim(), StringComparison.Ordinal) Then
                 Throw New InvalidOperationException("请先获取当前托盘的电芯条码。")
             End If
-            Dim channels = preparedBarcodePlan.ValidateChannels(GetSelectedChannels())
+            Dim channels = barcodePlan.ValidateChannels(GetSelectedChannels())
             If CheckCom_SCM() <> 1 Then Throw New InvalidOperationException("中位机串口通讯失败，无法启动手动测试。")
-            context = New ManualTestRunContext(preparedBarcodePlan, channels, currentOCVNum, AuthorizationService.CurrentUserName, DateTime.Now,
+            context = New ManualTestRunContext(barcodePlan, channels, currentOCVNum, AuthorizationService.CurrentUserName, startedAt,
                                               processNumSet, frmTest.hjwd, (Initsetting.Probelifespan - Initsetting.ProbeUsedCount).ToString(CultureInfo.InvariantCulture),
                                               FrmMesTask.chkResultDataUploadAssembly.Checked, Initsetting.MesApiAddress, Initsetting.EquipPC_ID, Initsetting.EquipPC_Password,
                                               Initsetting.downVoltage, Initsetting.upVoltage, Initsetting.downResistance, Initsetting.upResistance)
@@ -179,7 +179,7 @@ Partial Public Class FrmManualTest
 
     Private Async Function ConfirmAndSaveManualResultsAsync(rounds As List(Of ManualTestRoundSnapshot), connectionString As String) As Task
         Dim context = rounds(0).Context
-        Dim detail As String = If(context.Plan.IsSimulated, "模拟条码结果只保存到本地 OCV_DATA。", "本地保存成功后，按 MES 配置上传最后一轮。")
+        Dim detail As String = If(context.Plan.IsSimulated, "模拟条码结果只保存到本地 OCV_DATA。", "最后一轮按 MES 配置同步。")
         If MessageBox.Show(Me, "已完成 " & rounds.Count.ToString() & " 轮测量，是否保存到数据库？" & Environment.NewLine &
                            "同一电芯条码更新原结果，最终保留最后一轮。" & Environment.NewLine & detail,
                            "保存测试结果", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) <> DialogResult.Yes Then
@@ -211,6 +211,9 @@ Partial Public Class FrmManualTest
                 WriteManualLog("MES 上传失败：" & ex.Message)
                 MessageBox.Show(Me, "本地测量结果已保存，但 MES 处理失败：" & ex.Message, "MES 上传", MessageBoxButtons.OK, MessageBoxIcon.Warning)
             End Try
+        End If
+        If Not context.Plan.IsSimulated AndAlso Initsetting.MesDatabaseAutoUpload Then
+            lblStatus.Text &= "；已加入 MES 数据库同步队列"
         End If
         WriteManualLog(lblStatus.Text)
     End Function

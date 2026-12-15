@@ -11,6 +11,7 @@ Public Enum TestProgressStage
     Completed = 7
     Failed = 8
     Canceled = 9
+    WaitingForRetestDecision = 10
 End Enum
 
 Public NotInheritable Class TestProgressSnapshot
@@ -51,6 +52,13 @@ Public NotInheritable Class TestProgressState
     Private _message As String = String.Empty
     Private _startedAtUtc As DateTime?
     Private _endedAtUtc As DateTime?
+
+    Public ReadOnly Property IsInProgress As Boolean
+        Get
+            Return _stage <> TestProgressStage.Idle AndAlso _stage <> TestProgressStage.Completed AndAlso
+                   _stage <> TestProgressStage.Failed AndAlso _stage <> TestProgressStage.Canceled
+        End Get
+    End Property
 
     Public Sub Reset(Optional message As String = "等待开始")
         _stage = TestProgressStage.Idle
@@ -137,7 +145,7 @@ Public NotInheritable Class TestProgressState
     End Function
 
     Private Function GetEstimatedRemaining(elapsed As TimeSpan) As TimeSpan?
-        If _stage = TestProgressStage.Idle OrElse
+        If _stage = TestProgressStage.Idle OrElse _stage = TestProgressStage.WaitingForRetestDecision OrElse
            _stage = TestProgressStage.Completed OrElse
            _stage = TestProgressStage.Failed OrElse
            _stage = TestProgressStage.Canceled Then

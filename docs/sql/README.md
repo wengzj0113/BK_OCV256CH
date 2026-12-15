@@ -92,8 +92,14 @@
 
 ## 电芯 OCV0/1/2 汇总与 K 值（018）
 
-- 已有数据库部署应用前运行 `018_cell_ocv_summary.sql`；该迁移兼容 SQL Server 2008 R2，可重复运行。现代新库由 `001_create_ocv_data_schema.sql` 和 `002_create_core_procedures.sql` 创建相同表和过程；SQL Server 2008 R2 新库使用根目录完整安装脚本。
+- 先确保既有库已完成 014/015/016，再于部署应用前运行 `018_cell_ocv_summary.sql`；该迁移兼容 SQL Server 2008 R2，可重复运行。现代新库由 `001_create_ocv_data_schema.sql` 和 `002_create_core_procedures.sql` 创建相同表和过程；SQL Server 2008 R2 新库使用根目录完整安装脚本。
 - `dbo.CellOcvSummary` 按 trim 后的 `BatteryCode` 一行保存 OCV0/1/2 电压、最终内阻、阶段采集时间、K1/K2。单位分别为 V、mΩ、时间戳和 V/hour。缺阶段或时间差小于等于零时对应 K 为 NULL。
 - `usp_SaveTestResults` 在现有条码锁和事务内更新明细与汇总；NG 复测只有 `@OverwriteOriginal=1` 覆盖当前阶段结果时同步汇总。普通复测审计不更改汇总。
 - 升级不会从 `TestResult` 回填历史阶段：该表以条码为身份跨阶段覆盖，旧阶段值无法可靠恢复。汇总从升级后新保存的 OCV 阶段结果开始累计。
 - 执行 `019_verify_cell_ocv_summary_rollback.sql` 前先部署 018（或现代 001/002），并仅在一次性验证库运行。用例验证 OCV0/1/2 累积、小时差 K1/K2、同阶段覆盖重算、非正时间差、查询接口；全部夹具事务回滚。
+
+- 新表汇总所有电芯，每个电芯码唯一一行，共 17 列；不包含 TaskId0/1/2。重复同阶段测试更新该阶段当前值。
+- 本次恢复仅撤销误加的 CellOcvResult 汇总操作，不整文件回退已有条码保存、校准或复测功能。迁移不会 DROP、RENAME 或 UPDATE 现场既有的 CellOcvResult 表。
+- 普通保存只更新本批输入通道的汇总；其他通道的测量时间保持原值。阶段时间由调用端提供，应用和数据库必须一起升级。
+- 019 另覆盖 256 电芯、乱序到达、26 小时跨日间隔、负 K、部分通道、缺失电压、零时间差，以及强制汇总失败后的普通保存/NG 覆盖原子回滚。017 可继续验证原有条码保存行为。
+- 验证只使用独立命名的 SQL Server LocalDB 实例；完整 SQL Server 2008 R2 脚本在兼容级别 100 验证，不等同于在实际 SQL Server 2008 R2 引擎运行。

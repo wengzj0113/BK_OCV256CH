@@ -35,17 +35,24 @@ Public NotInheritable Class ManualTestBarcodePlan
             If code.Length > 100 OrElse Not seenCodes.Add(code) Then Throw New InvalidOperationException("电芯条码过长或重复：" & code)
             values.Add(channel, code)
         Next
-        Dim simulated As Boolean = values.Count = 0
-        If simulated Then
-            Dim trayKey As String
-            Using hash As SHA256 = SHA256.Create()
-                trayKey = BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(tray.ToUpperInvariant()))).Replace("-", "").Substring(0, 16)
-            End Using
-            For channel As Integer = 1 To 256
-                values.Add(channel, String.Format(CultureInfo.InvariantCulture, "TEST-{0:yyyyMMdd}-{1}-{2}", capturedAt, trayKey, channel))
-            Next
-        End If
-        Return New ManualTestBarcodePlan(tray, simulated, values)
+        If values.Count = 0 Then Return CreateSimulated(tray, capturedAt)
+        Return New ManualTestBarcodePlan(tray, False, values)
+    End Function
+
+    Friend Shared Function CreateDebug(capturedAt As DateTime) As ManualTestBarcodePlan
+        Return CreateSimulated("DEBUG-MANUAL-" & Guid.NewGuid().ToString("N"), capturedAt)
+    End Function
+
+    Private Shared Function CreateSimulated(tray As String, capturedAt As DateTime) As ManualTestBarcodePlan
+        Dim trayKey As String
+        Using hash As SHA256 = SHA256.Create()
+            trayKey = BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(tray.ToUpperInvariant()))).Replace("-", "").Substring(0, 16)
+        End Using
+        Dim values As New Dictionary(Of Integer, String)()
+        For channel As Integer = 1 To 256
+            values.Add(channel, String.Format(CultureInfo.InvariantCulture, "TEST-{0:yyyyMMdd}-{1}-{2}", capturedAt, trayKey, channel))
+        Next
+        Return New ManualTestBarcodePlan(tray, True, values)
     End Function
 
     Public Function ValidateChannels(selected As IEnumerable(Of Integer)) As List(Of Integer)
@@ -171,6 +178,7 @@ Friend NotInheritable Class ManualTestResultService
     End Sub
 
     Public Shared Sub SaveRounds(rounds As IList(Of ManualTestRoundSnapshot), connectionString As String)
+        Dim queueMesResult As Boolean = Initsetting.MesDatabaseAutoUpload
         Using service As New OcvDataService(connectionString)
             For Each round As ManualTestRoundSnapshot In rounds
                 Dim context = round.Context
@@ -185,7 +193,13 @@ Friend NotInheritable Class ManualTestResultService
                         .EquipmentCode = "XL_OCV_256CH", .WorkstationName = Environment.MachineName, .OperatorName = context.OperatorName, .IsRetest = False})
                     If task.Rows.Count = 0 Then Throw New InvalidOperationException("数据库未返回测试任务编号。")
                     taskId = Convert.ToInt64(task.Rows(0)("TestTaskId"))
-                    service.SaveTestResults(taskId.Value, round.CapturedAt, round.CreateResultInputs())
+                    Dim results = round.CreateResultInputs()
+                    If queueMesResult AndAlso Not context.Plan.IsSimulated AndAlso round Is rounds.Last() Then
+                        Dim batch = MesGradeBatch.FromResults(context.Plan.TrayCode, context.OcvStageCode, results)
+                        service.SaveTestResultsForMes(taskId.Value, round.CapturedAt, results, batch)
+                    Else
+                        service.SaveTestResults(taskId.Value, round.CapturedAt, results)
+                    End If
                     service.CompleteTestTask(taskId.Value)
                 Catch ex As Exception
                     If taskId.HasValue Then

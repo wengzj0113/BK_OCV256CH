@@ -9,12 +9,23 @@ Partial Public Class FrmManualTest
 
     Private ReadOnly channelButtons As New Dictionary(Of Integer, CheckBox)()
     Private ReadOnly selectedChannels As New HashSet(Of Integer)()
+    Private ReadOnly debugMode As Boolean
     Private isManualTesting As Boolean
 
     Public Sub New()
+        Me.New(False)
+    End Sub
+
+    Public Sub New(debugMode As Boolean)
+        Me.debugMode = debugMode
         InitializeComponent()
         PopulateChannelMatrix()
         UpdateSelectionSummary()
+        If debugMode Then
+            txtTrayCode.Enabled = False
+            btnGetBarcode.Enabled = False
+            lblBarcodeStatus.Text = "调试模式：启动时自动生成测试条码"
+        End If
     End Sub
 
     Private Sub CloseManualTestForm(sender As Object, e As EventArgs) Handles btnClose.Click
@@ -252,6 +263,8 @@ Partial Public Class FrmManualTest
                 control.Enabled = Not testing
             Next
         End If
+        txtTrayCode.Enabled = Not testing AndAlso Not debugMode
+        btnGetBarcode.Enabled = Not testing AndAlso Not debugMode
         If matrixPanel IsNot Nothing Then
             For Each control As Control In matrixPanel.Controls
                 control.Enabled = Not testing
@@ -266,56 +279,40 @@ Partial Public Class FrmManualTest
         End If
 
         Dim defaultName As String = "ManualTest_" & DateTime.Now.ToString("yyyyMMdd_HHmmss")
-        Dim requestedName As String = Microsoft.VisualBasic.Interaction.InputBox(
-            "请输入CSV文件名（不需要输入扩展名）：",
-            "导出测试结果",
-            defaultName).Trim()
-        If requestedName = String.Empty Then Return
-
-        If requestedName.EndsWith(".csv", StringComparison.OrdinalIgnoreCase) Then
-            requestedName = requestedName.Substring(0, requestedName.Length - 4)
-        End If
-        If requestedName = String.Empty OrElse requestedName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 Then
-            MsgBox("文件名不能为空，也不能包含路径分隔符或系统不允许的字符。", vbOKOnly, "文件名无效")
-            Return
-        End If
-
         Try
             Dim outputDirectory As String = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "testData")
             Directory.CreateDirectory(outputDirectory)
-            Dim outputPath As String = Path.Combine(outputDirectory, requestedName & ".csv")
-            If File.Exists(outputPath) AndAlso
-               MsgBox("文件已存在，是否覆盖？" & Environment.NewLine & outputPath,
-                      vbYesNo Or vbQuestion,
-                      "确认覆盖") <> vbYes Then
-                Return
-            End If
+            Dim outputPath As String
+            Using dialog As New SaveFileDialog With {
+                .Title = "导出测试结果",
+                .InitialDirectory = outputDirectory,
+                .FileName = defaultName,
+                .Filter = "Excel 工作簿 (*.xlsx)|*.xlsx|CSV（UTF-8） (*.csv)|*.csv",
+                .DefaultExt = "xlsx",
+                .RestoreDirectory = True,
+                .OverwritePrompt = True
+            }
+                If dialog.ShowDialog(Me) <> DialogResult.OK Then Return
+                outputPath = dialog.FileName
+            End Using
 
-            Dim csv As New StringBuilder()
-            Dim headers As New List(Of String)()
-            For Each column As DataGridViewColumn In resultGrid.Columns
-                headers.Add(EscapeCsvField(column.HeaderText))
-            Next
-            headers.Add(EscapeCsvField("维修通道"))
-            csv.AppendLine(String.Join(",", headers.ToArray()))
-
-            For Each row As DataGridViewRow In resultGrid.Rows
-                Dim fields As New List(Of String)()
-                For Each cell As DataGridViewCell In row.Cells
-                    fields.Add(EscapeCsvField(If(cell.Value Is Nothing, String.Empty, cell.Value.ToString())))
-                Next
-                If Not TypeOf row.Tag Is Integer Then Throw New InvalidOperationException("测试结果缺少对应的设备通道号。")
-                fields.Add(CInt(row.Tag).ToString(CultureInfo.InvariantCulture))
-                csv.AppendLine(String.Join(",", fields.ToArray()))
-            Next
-
-            File.WriteAllText(outputPath, csv.ToString(), New System.Text.UTF8Encoding(True))
+            Dim values = GetManualExportValues()
+            Select Case Path.GetExtension(outputPath).ToLowerInvariant()
+                Case ".xlsx"
+                    Using writer As New ManualTestWorkbookWriter(outputPath, DateTime.Now)
+                        writer.SaveSingleResult(values)
+                    End Using
+                Case ".csv"
+                    SaveManualResultCsv(outputPath, values)
+                Case Else
+                    Throw New InvalidOperationException("文件扩展名必须为 .xlsx 或 .csv。")
+            End Select
             lblStatus.Text = "结果已导出：" & Path.GetFileName(outputPath)
             WriteManualLog("导出测试结果：" & outputPath & "，行数=" & resultGrid.Rows.Count.ToString())
             Try
                 Process.Start(New ProcessStartInfo(outputPath) With {.UseShellExecute = True})
             Catch openException As Exception
-                WriteManualLog("CSV已保存但自动打开失败：" & openException.Message)
+                WriteManualLog("结果已保存但自动打开失败：" & openException.Message)
                 MsgBox("文件已保存，但自动打开失败：" & openException.Message & Environment.NewLine & outputPath,
                        vbOKOnly,
                        "文件已保存")
@@ -327,6 +324,46 @@ Partial Public Class FrmManualTest
             WriteManualLog("导出测试结果失败：" & ex.ToString())
             MsgBox("导出测试结果失败：" & ex.Message, vbOKOnly, "导出失败")
         End Try
+    End Sub
+
+    Private Function GetManualExportValues() As Object(,)
+        Dim values(resultGrid.Rows.Count, resultGrid.Columns.Count) As Object
+        For Each column As DataGridViewColumn In resultGrid.Columns
+            values(0, column.Index) = column.HeaderText
+        Next
+        values(0, resultGrid.Columns.Count) = "维修通道"
+
+        For Each row As DataGridViewRow In resultGrid.Rows
+            For Each cell As DataGridViewCell In row.Cells
+                Dim value = Convert.ToString(cell.Value, CultureInfo.CurrentCulture)
+                Dim number As Double
+                If (cell.ColumnIndex = 3 OrElse cell.ColumnIndex = 4) AndAlso
+                   Double.TryParse(value, NumberStyles.Float, CultureInfo.CurrentCulture, number) Then
+                    values(row.Index + 1, cell.ColumnIndex) = number
+                Else
+                    values(row.Index + 1, cell.ColumnIndex) = value
+                End If
+            Next
+            If Not TypeOf row.Tag Is Integer Then Throw New InvalidOperationException("测试结果缺少对应的设备通道号。")
+            values(row.Index + 1, resultGrid.Columns.Count) = CInt(row.Tag)
+        Next
+        Return values
+    End Function
+
+    Private Shared Sub SaveManualResultCsv(outputPath As String, values As Object(,))
+        Dim csv As New StringBuilder()
+        For row As Integer = 0 To values.GetUpperBound(0)
+            Dim fields As New List(Of String)()
+            For column As Integer = 0 To values.GetUpperBound(1)
+                Dim value = values(row, column)
+                Dim field = If(TypeOf value Is Double,
+                               Convert.ToDouble(value).ToString("0.0000", CultureInfo.CurrentCulture),
+                               Convert.ToString(value, CultureInfo.CurrentCulture))
+                fields.Add(EscapeCsvField(field))
+            Next
+            csv.AppendLine(String.Join(",", fields))
+        Next
+        File.WriteAllText(outputPath, csv.ToString(), New System.Text.UTF8Encoding(True))
     End Sub
 
     Private Shared Function EscapeCsvField(value As String) As String

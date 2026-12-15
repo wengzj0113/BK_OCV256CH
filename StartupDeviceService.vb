@@ -108,7 +108,7 @@ Public NotInheritable Class StartupDeviceService
         result.PlcChecked = options.CheckPlc
         result.Plc = If(options.CheckPlc, RunCheck("PLC", 1, Function() CheckPlc(), result), CShort(1))
         result.MesChecked = options.CheckMes
-        result.Mes = If(options.CheckMes, RunCheck("MES", 1, Function() CheckTcp_MES(), result), CShort(1))
+        result.Mes = If(options.CheckMes, RunCheck("MES", 1, Function() CheckMesConnection(Initsetting), result), CShort(1))
 
         StartupTiming.Mark("device-check-end", String.Format("SCM={0};34461={1};3561={2};PLC={3};MES={4}",
                                                                result.Scm,
@@ -117,6 +117,26 @@ Public NotInheritable Class StartupDeviceService
                                                                result.Plc,
                                                                result.Mes))
         Return result
+    End Function
+
+    Private Shared Function CheckMesConnection(settings As Initset) As Short
+        Try
+            Dim database As New MesDatabaseService(settings)
+            database.CheckConnection()
+        Catch ex As Exception
+            Throw New InvalidOperationException(
+                String.Format("SQL Server 登录失败（服务器 {0}，数据库 {1}）：{2}",
+                              settings.MesDatabaseServer, settings.MesDatabaseName, ex.Message), ex)
+        End Try
+
+        If Not String.IsNullOrWhiteSpace(settings.MesApiAddress) Then
+            Try
+                CheckMesApi(settings.MesApiAddress.Trim())
+            Catch ex As Exception
+                Throw New InvalidOperationException("MES API 检查失败：" & ex.Message, ex)
+            End Try
+        End If
+        Return 1
     End Function
 
     Private Shared Function InitializeMain3562AtStartup() As Short

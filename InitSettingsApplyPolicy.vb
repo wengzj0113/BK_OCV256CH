@@ -89,6 +89,11 @@ Friend NotInheritable Class InitSettingsApplyPolicy
            previousSettings.strUserID <> currentSettings.strUserID OrElse
            previousSettings.strpwd <> currentSettings.strpwd OrElse
            previousSettings.MesApiAddress <> currentSettings.MesApiAddress OrElse
+           previousSettings.MesDatabaseServer <> currentSettings.MesDatabaseServer OrElse
+           previousSettings.MesDatabaseName <> currentSettings.MesDatabaseName OrElse
+           previousSettings.MesDatabaseUser <> currentSettings.MesDatabaseUser OrElse
+           previousSettings.MesDatabasePassword <> currentSettings.MesDatabasePassword OrElse
+           previousSettings.MesDatabaseAutoUpload <> currentSettings.MesDatabaseAutoUpload OrElse
            previousSettings.EquipPC_ID <> currentSettings.EquipPC_ID OrElse
            previousSettings.EquipPC_Password <> currentSettings.EquipPC_Password Then
             changes = changes Or InitSettingsChangeKind.ExternalServices
@@ -212,6 +217,10 @@ Friend NotInheritable Class InitSettingsApplyPolicy
     Public Shared Function RequiresMesRecheck(previousSettings As Initset,
                                               currentSettings As Initset) As Boolean
         Return previousSettings.MesApiAddress <> currentSettings.MesApiAddress OrElse
+               previousSettings.MesDatabaseServer <> currentSettings.MesDatabaseServer OrElse
+               previousSettings.MesDatabaseName <> currentSettings.MesDatabaseName OrElse
+               previousSettings.MesDatabaseUser <> currentSettings.MesDatabaseUser OrElse
+               previousSettings.MesDatabasePassword <> currentSettings.MesDatabasePassword OrElse
                previousSettings.EquipPC_ID <> currentSettings.EquipPC_ID OrElse
                previousSettings.EquipPC_Password <> currentSettings.EquipPC_Password
     End Function

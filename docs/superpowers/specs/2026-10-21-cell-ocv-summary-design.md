@@ -1,43 +1,29 @@
-# 按电芯汇总 OCV 阶段数据设计
+# 所有电芯 OCV 阶段汇总设计（修正版）
 
-## 目标
+## 已确认的目标
+dbo.CellOcvSummary 汇总所有电芯的测试数据，BatteryCode 唯一且每码一行；不同托盘、任务和通道的电芯都写入这同一张表。每阶段保留最后一次明确保存的值，不把它当成历次重测历史表。
+撤回本次误加的 CellOcvResult 汇总定义、过程和查询接口。恢复边界是本次汇总功能之前的工作区；保留此前 016 的条码当前结果、校准快照、NG 来源校验与审计逻辑，不用 Git HEAD 覆盖其他未提交的工作。
+提交基线没有 CellOcvResult 定义；若现场存在同名表，迁移不得删除、重命名或改写它的数据，也不再从本功能向它写入。
 
-新增 `dbo.CellOcvSummary`，按 `BatteryCode` 唯一保存一个电芯的 OCV0、OCV1、OCV2 当前阶段值。现有 `dbo.TestResult` 仍承担当前结果明细与判定用途；汇总表用于保留跨阶段结果，因为当前 `usp_SaveTestResults` 会按电芯码覆盖 `TestResult` 行，后续阶段保存会替换前一阶段明细。
+## 字段（共 17 个）
+BatteryCode nvarchar(100) 主键。Vol0/1/2 decimal(18,9) 为 V；Res0/1/2 decimal(18,6) 为最终内阻 mΩ；Time0/1/2 datetime2(3) 为阶段采集完成时间；K1/K2 decimal(18,9) 为 V/hour。阶段值、时间及 K 可空。
+TrayCode nvarchar(100)、ChannelNo smallint 为最近一次保存的托盘和通道；CreatedAt datetime2(0)、UpdatedAt datetime2(3)、RowVersion rowversion 为维护字段。
+不设置 TaskId0/1/2 或 TestResultId 关联列。
 
-## 字段与单位
+## 写入和计算
+保留 TestResult 的既有条码保存行为；在相同条码应用锁和事务中额外同步 CellOcvSummary。
+所有现有结果入库入口（正式、手动多轮、自动最终结果、Debug 以及实际覆盖原结果的 NG 复测）按电芯码更新对应 OCV0/1/2 阶段。自动中间轮次遵循原来的落库规则；审计型 NG 复测不改汇总。
+每次普通保存只同步本批输入通道，不能因任务复用而改变未测电芯的时间。条码 trim 和 TrayCell 回退规则沿用既有保存流程。
+调用端传入阶段完成时间，禁止用延迟入库时间替代；同一保存批次时间一致。
+K1=(Vol1-Vol0)/(Time1-Time0 的小时数)，K2=(Vol2-Vol1)/(Time2-Time1 的小时数)；差值带符号，缺电压、缺时间或间隔 <=0 时为 NULL。小时差保留跨日和毫秒精度。
+重测只更新相应阶段并重算两项 K；其他阶段保留。任何明细、汇总或复测审计失败均回滚。
 
-- `BatteryCode nvarchar(100)`：主键；写入前 trim，空值拒绝。
-- `Vol0/Vol1/Vol2 decimal(18,9)`：电压，V，与 `TestResult.VoltageVolt` 一致。
-- `Res0/Res1/Res2 decimal(18,6)`：最终内阻，mΩ，与 `TestResult.FinalResistanceMilliohm` 一致。
-- `Time0/Time1/Time2 datetime2(3)`：各 OCV 阶段结果采集完成时间。每个保存批次使用一次一致的阶段时间，由保存过程接收调用端明确传入；不得用延迟写入的 `CreatedAt` 伪装测量时间。
-- `K1/K2 decimal(18,9)`：分别为 V/hour；OCV0 不设 K。
-- `TrayCode nvarchar(100)`、`ChannelNo smallint`：最近一次阶段结果的托盘/通道定位信息。
-- `TaskId0/TaskId1/TaskId2 bigint`：阶段来源任务，便于追溯；不保存 `TestResultId`，因为该 ID 在跨阶段条码覆盖时会被原地复用。
-- `CreatedAt datetime2(0)`、`UpdatedAt datetime2(3)`、`RowVersion rowversion`：记录维护字段。
+## 部署和查询
+新增 usp_UpsertCellOcvSummary 和 usp_GetCellOcvSummary；OcvDataService.GetCellOcvSummary 按条码参数化查询。
+既有库按 014、015、016、018 顺序升级，018_cell_ocv_summary.sql 可重复执行；部署新的应用前先升级数据库。旧应用缺少阶段时间参数，数据库和应用应一起切换。
+现代新库使用 001/002，SQL Server 2008 R2 新库使用根目录完整安装脚本。
+不从 TestResult 回填已被覆盖的历史阶段；从上线后的新保存结果开始累积。保留已有 CellOcvResult 的历史数据，不自动迁移推测其含义。
 
-阶段值列和来源任务列可空，支持阶段尚未完成的电芯。
-
-## 计算规则
-
-- `K1 = (Vol1 - Vol0) * 3600000 / elapsedMilliseconds(Time0, Time1)`。
-- `K2 = (Vol2 - Vol1) * 3600000 / elapsedMilliseconds(Time1, Time2)`。
-- 任一所需阶段值或时间缺失，或时间差小于等于零时，对应 K 为 `NULL`。SQL Server 2008 R2 以 `DATEDIFF(day, t0, t1) * 86400000 + DATEDIFF(millisecond, CONVERT(time(3), t0), CONVERT(time(3), t1))` 得到毫秒差；现代 SQL 可用 `DATEDIFF_BIG(millisecond, t0, t1)`。
-- 任意阶段结果被新保存覆盖时，更新该阶段列并从当前三个阶段值重算 K1/K2，避免前序阶段变化后留下过期斜率。
-- 数据库统一按 V/hour 计算；如业务最终要求 mV/hour，应另行确认后同时调整单位注释、精度和消费端展示。
-
-## 数据流和事务
-
-`OcvDataService.SaveTestResults` 增加阶段采集时间参数并传给 `dbo.usp_SaveTestResults`。保存过程在现有条码级应用锁和事务内完成规范化、更新 `TestResult`，然后根据任务的 `OcvStage.StageCode` 更新 `CellOcvSummary` 对应阶段列并重算 K 值。任一写入失败则两张表一起回滚。事务内的汇总 upsert 使用已规范化的 BatteryCode，不依赖更新后会被覆盖的 TestResult 内容。
-
-所有通过 `usp_SaveTestResults` 接受的结果都会写入汇总表，包含 Formal、Manual、Retest、Debug 来源；重复保存同一阶段时该阶段按现有“当前结果覆盖”语义更新。扫码 NG 复测审计入口 `usp_SaveNgRetest` 不更新汇总表，因为它不覆盖当前 OCV 阶段结果，只有选择覆盖原结果并确实更新 `TestResult` 时才需同步更新该阶段汇总。实现计划应覆盖这个分支并保持两个写路径原子一致。
-
-自动 PLC 流程在 `PublishFinalCycle` 以当前设备阶段创建最终任务并调用同一保存过程，因此不增加独立的汇总写逻辑。
-
-## 查询和部署
-
-新增 `dbo.usp_GetCellOcvSummary(@BatteryCode)`，按 trim 后条码返回一行汇总，供应用或 SQL 查询使用。部署 SQL Server 2008 R2 兼容增量迁移脚本，并同步现代 `001_create_ocv_data_schema.sql`、`002_create_core_procedures.sql` 和根目录完整安装脚本。迁移创建空汇总表，不尝试从 `TestResult` 回填 OCV0/1/2：由于当前表按条码跨阶段覆盖，旧阶段值已不可可靠恢复。
-
-## 验收重点
-
-验证 OCV0 → OCV1 → OCV2 分阶段保存、阶段乱序保存、缺阶段 K=NULL、正确小时差、零/负时间差、同阶段覆盖后 K 重算、不同电芯并存、条码空值/空白、事务回滚、并发同码保存串行化，以及 SQL Server 2008 R2 兼容迁移。
-
+## 验收
+覆盖所有 256 通道、多电芯唯一性、OCV0/1/2、乱序阶段、跨日小时差、负 K、缺阶段/电压、零/负间隔、重复和部分通道更新、NG 覆盖/审计、来源浮点精度、查询归一化、失败回滚、并发同码保存及原有条码保存回归。
+验证 SQL Server 2008 R2 脚本在当前可用引擎兼容级别 100 的安装和行为；实际 2008 R2 引擎验收另列为环境限制。

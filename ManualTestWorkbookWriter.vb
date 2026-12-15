@@ -60,6 +60,32 @@ Friend NotInheritable Class ManualTestWorkbookWriter
         End Try
     End Sub
 
+    Public Sub SaveSingleResult(values As Object(,))
+        If isDisposed Then Throw New ObjectDisposedException(NameOf(ManualTestWorkbookWriter))
+        summaryWorksheet.Name = "测试结果"
+        Dim lastRow = values.GetLength(0).ToString(CultureInfo.InvariantCulture)
+        Dim table As Excel.Range = Nothing
+        Dim textColumns As Excel.Range = Nothing
+        Dim numericColumns As Excel.Range = Nothing
+        Dim columns As Excel.Range = Nothing
+        Try
+            table = CType(summaryWorksheet.Range("A1", "G" & lastRow), Excel.Range)
+            textColumns = CType(summaryWorksheet.Range("A2", "C" & lastRow), Excel.Range)
+            textColumns.NumberFormat = "@"
+            numericColumns = CType(summaryWorksheet.Range("D2", "E" & lastRow), Excel.Range)
+            numericColumns.NumberFormat = "0.0000"
+            table.Value2 = values
+            columns = CType(table.Columns, Excel.Range)
+            columns.AutoFit()
+            SaveWorkbook()
+        Finally
+            ReleaseComObject(columns)
+            ReleaseComObject(numericColumns)
+            ReleaseComObject(textColumns)
+            ReleaseComObject(table)
+        End Try
+    End Sub
+
     Public Sub AddRound(roundNumber As Integer,
                         capturedAt As DateTime,
                         rows As IList(Of ManualTestWorkbookRow))

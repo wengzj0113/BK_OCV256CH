@@ -415,6 +415,7 @@
     <Compile Include="ManualTestData.vb" />
     <Compile Include="ManualTestExecution.vb">
       <DependentUpon>FrmManualTest.vb</DependentUpon>
+      <SubType>Form</SubType>
     </Compile>
     <Compile Include="FrmManualTest.Designer.vb">
       <DependentUpon>FrmManualTest.vb</DependentUpon>
@@ -571,6 +572,7 @@
       <DesignTimeSharedInput>True</DesignTimeSharedInput>
     </Compile>
     <Compile Include="OcvDataService.vb" />
+    <Compile Include="MesDatabaseService.vb" />
     <Compile Include="ResultDataUploadAssembly.vb" />
     <Compile Include="SocketClient.vb" />
     <Compile Include="StateAndStopReasonUpload.vb" />

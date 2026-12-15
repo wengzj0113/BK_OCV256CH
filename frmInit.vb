@@ -619,6 +619,11 @@ Public Class frmInit
         TempInitsetting.ProbeUsedCount = txtProbeUsed.Text
         'mes 管理
         TempInitsetting.MesApiAddress = txtMesApiAddress.Text
+        TempInitsetting.MesDatabaseServer = txtMesDatabaseServerIP.Text.Trim()
+        TempInitsetting.MesDatabaseName = TxtMesDatabaseName.Text.Trim()
+        TempInitsetting.MesDatabaseUser = TxtMesBaseUser.Text.Trim()
+        TempInitsetting.MesDatabasePassword = TxtMesBasePsw.Text
+        TempInitsetting.MesDatabaseAutoUpload = CheckBox1.Checked
         '校准模块阻值
         TempInitsetting.cailibrateModelValue = txtCailiModelValue.Text
         '超温报警
@@ -823,6 +828,12 @@ Public Class frmInit
         txt34461.Text = Initsetting.IpAddOf34461
         'MES api 地址
         txtMesApiAddress.Text = Initsetting.MesApiAddress
+        'MES 数据库连接
+        txtMesDatabaseServerIP.Text = If(Initsetting.MesDatabaseServer, DefaultMesDatabaseServer)
+        TxtMesDatabaseName.Text = If(Initsetting.MesDatabaseName, DefaultMesDatabaseName)
+        TxtMesBaseUser.Text = If(Initsetting.MesDatabaseUser, DefaultMesDatabaseUser)
+        TxtMesBasePsw.Text = If(Initsetting.MesDatabasePassword, DefaultMesDatabasePassword)
+        CheckBox1.Checked = Initsetting.MesDatabaseAutoUpload
         '校准模块阻值
         txtCailiModelValue.Text = Initsetting.cailibrateModelValue
         '超温报警

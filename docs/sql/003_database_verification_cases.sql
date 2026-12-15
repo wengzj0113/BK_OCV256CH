@@ -157,6 +157,7 @@ BEGIN TRY
         @OperatorName = N'Verification',
         @Remark = N'Verification calibration';
 
+    DECLARE @StageTestTime datetime2(3) = SYSDATETIME();
     DECLARE @Results dbo.TestResultInputType;
     INSERT INTO @Results
     (
@@ -172,7 +173,7 @@ BEGIN TRY
         (129, NULL, 4, 3.704000000, 1.300000, 0.000000, 1.300000, 0, NULL, N'FormalTest'),
         (256, NULL, 5, 3.705000000, 1.400000, 0.000000, 1.400000, 0, NULL, N'FormalTest');
 
-    EXEC dbo.usp_SaveTestResults @TestTaskId = @TaskId, @StageTestTime = sysdatetime(), @Results = @Results;
+    EXEC dbo.usp_SaveTestResults @TestTaskId = @TaskId, @StageTestTime = @StageTestTime, @Results = @Results;
 
     IF (SELECT COUNT(*) FROM dbo.TestResult WHERE TestTaskId = @TaskId) <> 5
         THROW 51007, 'TestResult count is incorrect.', 1;
@@ -188,7 +189,7 @@ BEGIN TRY
         THROW 51008, 'Calibration value was not applied to final resistance.', 1;
 
     PRINT N'Case 7: repeat save test results must stay idempotent';
-    EXEC dbo.usp_SaveTestResults @TestTaskId = @TaskId, @StageTestTime = sysdatetime(), @Results = @Results;
+    EXEC dbo.usp_SaveTestResults @TestTaskId = @TaskId, @StageTestTime = @StageTestTime, @Results = @Results;
 
     IF (SELECT COUNT(*) FROM dbo.TestResult WHERE TestTaskId = @TaskId) <> 5
         THROW 51009, 'Duplicate test results were created.', 1;
@@ -219,6 +220,9 @@ BEGIN TRY
     IF (SELECT COUNT(*) FROM dbo.UploadOutbox WHERE IdempotencyKey = @UploadKey) <> 1
         THROW 51011, 'UploadOutbox idempotency failed.', 1;
 
+    -- NextRetryAt is datetime2(0): rounding can put a newly enqueued row up to
+    -- half a second in the future. Make this fixture due before testing its lock.
+    UPDATE dbo.UploadOutbox SET NextRetryAt=DATEADD(second,-1,SYSDATETIME()) WHERE IdempotencyKey=@UploadKey;
     EXEC dbo.usp_GetPendingUploads @BatchSize = 10, @LockedBy = N'Verification', @LockSeconds = 120;
 
     IF NOT EXISTS (SELECT 1 FROM dbo.UploadOutbox WHERE IdempotencyKey = @UploadKey AND Status = N'Uploading')

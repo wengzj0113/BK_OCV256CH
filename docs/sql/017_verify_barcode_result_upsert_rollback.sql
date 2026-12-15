@@ -1,4 +1,4 @@
-/* Run only against a disposable verification database after 015/016.
+/* Run only against a disposable verification database after 015/016/018 (or the current 001/002 baseline).
    All fixtures run inside transactions and are rolled back, including negative cases.
    Compatible with SQL Server 2008 R2+. No application connection settings are used. */
 USE OCV_DATA;
@@ -64,8 +64,8 @@ BEGIN TRY
 
     INSERT @Results(ChannelNo, BatteryCode, ExecutionOrder, VoltageVolt, RawResistanceMilliohm, CalibrationValueMilliohm, IsNg, ResultSource)
     VALUES(1, N' ', 2, 3.7, 1.1, 0.2, 1, N'ManualTest'), (2, @B, 1, 3.8, 1.2, 0.3, 0, N'ManualTest');
-    EXEC dbo.usp_SaveTestResults @TestTaskId=@Task2, @Results=@Results;
-    EXEC dbo.usp_SaveTestResults @TestTaskId=@Task2, @Results=@Results;
+    EXEC dbo.usp_SaveTestResults @StageTestTime=@Now, @TestTaskId=@Task2, @Results=@Results;
+    EXEC dbo.usp_SaveTestResults @StageTestTime=@Now, @TestTaskId=@Task2, @Results=@Results;
     IF (SELECT COUNT(*) FROM dbo.TestResult WHERE LTRIM(RTRIM(BatteryCode))=@A) <> 1
         RAISERROR(N'Touched legacy duplicates were not collapsed.',16,1);
     IF (SELECT COUNT(*) FROM dbo.TestResult WHERE BatteryCode=@Untouched) <> 2
@@ -100,11 +100,11 @@ BEGIN TRY
     DELETE FROM @Results;
     INSERT @Results(ChannelNo, BatteryCode, VoltageVolt, RawResistanceMilliohm, CalibrationValueMilliohm, IsNg)
     VALUES(2,@A,3.9,2,0.1,1),(1,@B,3.6,3,0.2,0);
-    EXEC dbo.usp_SaveTestResults @TestTaskId=@Task2, @Results=@Results;
+    EXEC dbo.usp_SaveTestResults @StageTestTime=@Now, @TestTaskId=@Task2, @Results=@Results;
     IF NOT EXISTS(SELECT 1 FROM dbo.TestResult WHERE TestResultId=@CanonicalId AND ChannelNo=2)
         RAISERROR(N'Barcode channel swap failed.',16,1);
     -- Move the same barcodes again across stage, tray, Debug -> Manual; clear obsolete spec limits.
-    EXEC dbo.usp_SaveTestResults @TestTaskId=@Task3, @Results=@Results;
+    EXEC dbo.usp_SaveTestResults @StageTestTime=@Now, @TestTaskId=@Task3, @Results=@Results;
     IF (SELECT COUNT(*) FROM dbo.TestResult WHERE BatteryCode IN(@A,@B)) <> 2
         RAISERROR(N'Cross-task/stage/mode save created extra rows.',16,1);
     IF NOT EXISTS(SELECT 1 FROM dbo.TestResult WHERE TestResultId=@CanonicalId AND TestTaskId=@Task3
@@ -206,8 +206,8 @@ BEGIN TRY
     DELETE FROM @Results;
     INSERT @Results(ChannelNo,BatteryCode,VoltageVolt,RawResistanceMilliohm,CalibrationValueMilliohm,IsNg,ResultSource)
     VALUES(3,N' '+@NormalCode+N' ',3.75,2,0.25,1,N'ManualTest');
-    EXEC dbo.usp_SaveTestResults @TestTaskId=@Task3,@Results=@Results;
-    EXEC dbo.usp_SaveTestResults @TestTaskId=@Task3,@Results=@Results;
+    EXEC dbo.usp_SaveTestResults @StageTestTime=@Now, @TestTaskId=@Task3,@Results=@Results;
+    EXEC dbo.usp_SaveTestResults @StageTestTime=@Now, @TestTaskId=@Task3,@Results=@Results;
     IF NOT EXISTS(SELECT 1 FROM dbo.TestResult WHERE TestResultId=@NormalCanonicalId AND CreatedAt=@NormalCreated
         AND BatteryCode=@NormalCode AND TestTaskId=@Task3 AND ChannelNo=3 AND VoltageVolt=3.75
         AND RawResistanceMilliohm=2 AND CalibrationValueMilliohm=0.25 AND FinalResistanceMilliohm=2.25)
@@ -229,7 +229,7 @@ BEGIN TRY
     UPDATE dbo.TestResult SET BatteryCode=NULL WHERE TestResultId=@NormalCanonicalId;
     INSERT dbo.TrayCell(TrayId,ChannelNo,RowNo,ColNo,BatteryCode,SourceType)
     VALUES(@TrayId,3,3,1,@NormalCode,N'Verification');
-    EXEC dbo.usp_SaveTestResults @TestTaskId=@Task3,@Results=@Results;
+    EXEC dbo.usp_SaveTestResults @StageTestTime=@Now, @TestTaskId=@Task3,@Results=@Results;
     IF NOT EXISTS(SELECT 1 FROM dbo.TestResult WHERE TestResultId=@NormalCanonicalId AND BatteryCode=@NormalCode)
         RAISERROR(N'Ordinary fallback occupant was rejected or replaced instead of updated.',16,1);
     ROLLBACK TRANSACTION;
@@ -327,7 +327,7 @@ BEGIN
         SET @Expected=N'audit source result belongs to another barcode';
     END
     BEGIN TRY
-        IF @Case<>6 AND @Case<>8 AND @Case<>9 EXEC dbo.usp_SaveTestResults @TestTaskId=@Task1,@Results=@Results;
+        IF @Case<>6 AND @Case<>8 AND @Case<>9 EXEC dbo.usp_SaveTestResults @StageTestTime=@Now, @TestTaskId=@Task1,@Results=@Results;
         ELSE IF @Case=6 EXEC dbo.usp_SaveNgRetest @BatteryCode=@A,@TrayCode=@Tray,@ChannelNo=1,@TrayPosition=N'1-1',
             @OriginalVoltage=3,@OriginalResistance=1,@OriginalResult=N'NG',@RetestVoltage=3,
             @RetestResistance=1,@RetestRawResistanceMilliohm=1,@CalibrationValueMilliohm=0,
