@@ -8,7 +8,7 @@ using System.Collections.Generic;
 using software;
 public sealed class HandoffPlc : IPlcAutomationClient {
     public bool IsOpen { get { return true; } }
-    public bool R150 = true, R151, R152;
+    public bool R150, R151, R152;
     public int R150Reads, R151Reads, R152Reads;
     public int R160Writes, R161Writes, R162Writes;
     public int FailGradeAttempts, FailR160Writes, FailR161Writes, FailR162Writes;
@@ -20,6 +20,7 @@ public sealed class HandoffPlc : IPlcAutomationClient {
     public bool ReadR150() { R150Reads++; Events.Add("read:R150"); return R150; }
     public bool ReadR151() { R151Reads++; Events.Add("read:R151"); return R151; }
     public bool ReadR152() { R152Reads++; Events.Add("read:R152:" + (R152 ? "1" : "0")); return R152; }
+    public bool ReadX1F() { return false; }
     public void WriteR160() {
         Events.Add("write:R160");
         if (FailR160Writes > 0) { FailR160Writes--; throw new Exception("temporary R160 timeout"); }
@@ -35,7 +36,7 @@ public sealed class HandoffPlc : IPlcAutomationClient {
         if (FailR162Writes > 0) { FailR162Writes--; throw new Exception("temporary R162 timeout"); }
         R162Writes++;
     }
-    public void WriteNgSelection(int channel) {
+    public void WriteNgSelection(int channel, Action<string> captureResponse) {
         Events.Add("write:DT:" + channel + ":2");
         if (FailGradeAttempts > 0) { FailGradeAttempts--; throw new Exception("temporary DT timeout"); }
         GradeWrites.Add(channel + ":2");
@@ -59,7 +60,7 @@ public sealed class HandoffScanner : ITrayScannerClient {
 }
 public sealed class HandoffHost : IAutomaticTestHost {
 public int SaveCalls, InitialCalls, ManualPrompts, PrepareCalls;
-    public bool Sorting = true, NoNg, CancelManual, HoldInitialPass, FailInitialPass;
+    public bool Sorting = true, NoNg, CancelManual, HoldInitialPass, FailInitialPass, FailSave;
     public string ManualCode = "TRAY-NEW";
     private Action<TestPassResult> pendingInitialCompleted;
     private Action<Exception> pendingInitialFailed;
@@ -104,11 +105,12 @@ public int SaveCalls, InitialCalls, ManualPrompts, PrepareCalls;
         results.Add(new ChannelTestResult { ChannelNumber = 3, IsNg = false });
         return new TestPassResult { Completed = true, Results = results };
     }
-    public void StartRetestPass(IReadOnlyList<int> channels, Action<TestPassResult> completed, Action<Exception> failed) {
+    public void StartRetestPass(IReadOnlyList<int> channels, int retestRound, Action<TestPassResult> completed, Action<Exception> failed) {
         throw new Exception("unexpected retest");
     }
     public bool PublishFinalCycle(AutomaticTestCycle cycle) {
         SaveCalls++;
+        if (FailSave) throw new InvalidOperationException("simulated local database failure");
         return NoNg ? cycle.CurrentNgChannels.Count == 0 : cycle.CurrentNgChannels.SetEquals(new int[] { 2 });
     }
     public void ReportAutomaticStatus(string message) {}
@@ -135,6 +137,8 @@ function Assert-EventContains($events, $text, $message) {
     if (-not $combinedEvents.Contains($text)) { throw ($message + ' Events: ' + $combinedEvents) }
 }
 function Start-TestCycle($coordinator, $plc) {
+    Invoke-Poll $coordinator # establish idle levels
+    $plc.R150 = $true
     Invoke-Poll $coordinator # R150 -> scan -> R160
     $plc.R150 = $false
     Invoke-Poll $coordinator # R150 reset -> arm R151
@@ -143,9 +147,62 @@ function Start-TestCycle($coordinator, $plc) {
     Invoke-Poll $coordinator # R151=1 -> test/save/R161
 }
 function Prepare-TrayOnly($coordinator, $plc) {
+    Invoke-Poll $coordinator # establish idle levels
+    $plc.R150 = $true
     Invoke-Poll $coordinator # R150 -> scan -> R160
     $plc.R150 = $false
     Invoke-Poll $coordinator # clear the R150 edge before the next request
+}
+
+$stalePlc = [HandoffPlc]::new()
+$staleHost = [HandoffHost]::new()
+$staleScanner = [HandoffScanner]::new()
+$staleCoordinator = New-Coordinator $stalePlc $staleScanner $staleHost
+$stalePlc.R150 = $stalePlc.R151 = $stalePlc.R152 = $true
+Invoke-Poll $staleCoordinator
+if ($staleScanner.TriggerCount -ne 0 -or $stalePlc.R160Writes -ne 0 -or $stalePlc.R162Writes -ne 0) {
+    throw 'Starting automatic mode must ignore all held PLC requests.'
+}
+$stalePlc.R150 = $stalePlc.R151 = $false
+Invoke-Poll $staleCoordinator
+$stalePlc.R150 = $true
+Invoke-Poll $staleCoordinator
+if ($staleScanner.TriggerCount -ne 0) { throw 'All three inputs must be low in the same poll.' }
+$stalePlc.R150 = $stalePlc.R152 = $false
+Invoke-Poll $staleCoordinator
+$stalePlc.R152 = $true
+Invoke-Poll $staleCoordinator
+if ($stalePlc.R162Writes -ne 0) { throw 'Idle R152 cannot acknowledge an unconfirmed tray.' }
+$stalePlc.R150 = $true
+Invoke-Poll $staleCoordinator
+if ($staleScanner.TriggerCount -ne 1 -or $stalePlc.R160Writes -ne 1 -or $stalePlc.R162Writes -ne 0) {
+    throw 'Fresh R150 must prepare exactly one tray without reusing an ignored R152.'
+}
+$staleCoordinator.RequestStopCurrentCycle()
+Invoke-Poll $staleCoordinator
+if ($staleScanner.TriggerCount -ne 1 -or $stalePlc.R162Writes -ne 0) { throw 'Reset must reject held requests.' }
+$stalePlc.R150 = $stalePlc.R152 = $false
+Invoke-Poll $staleCoordinator
+$stalePlc.R150 = $true
+Invoke-Poll $staleCoordinator
+if ($staleScanner.TriggerCount -ne 2 -or $stalePlc.R160Writes -ne 2) { throw 'A fresh R150 after reset must scan.' }
+
+$earlyFixturePlc = [HandoffPlc]::new()
+$earlyFixtureHost = [HandoffHost]::new()
+$earlyFixtureCoordinator = New-Coordinator $earlyFixturePlc ([HandoffScanner]::new()) $earlyFixtureHost
+Invoke-Poll $earlyFixtureCoordinator
+$earlyFixturePlc.R151 = $earlyFixturePlc.R150 = $true
+Invoke-Poll $earlyFixtureCoordinator
+Invoke-Poll $earlyFixtureCoordinator
+if ($earlyFixturePlc.R160Writes -ne 1 -or $earlyFixtureHost.InitialCalls -ne 0) {
+    throw 'R151 sampled before tray confirmation cannot start a test.'
+}
+$earlyFixturePlc.R151 = $false
+Invoke-Poll $earlyFixtureCoordinator
+$earlyFixturePlc.R151 = $true
+Invoke-Poll $earlyFixtureCoordinator
+if ($earlyFixtureHost.InitialCalls -ne 1 -or $earlyFixturePlc.R161Writes -ne 1) {
+    throw 'Fresh R151 after tray confirmation must still start the test.'
 }
 
 $faultPlc = [HandoffPlc]::new()
@@ -191,9 +248,14 @@ $earlyPlc.R152 = $true
 Invoke-Poll $earlyCoordinator
 if ($earlyPlc.R162Writes -ne 1 -or $earlyPlc.GradeWrites.Count -ne 0 -or
     $earlyPlc.R161Writes -ne 0 -or $earlyHost.InitialCalls -ne 0) {
-    throw 'R152 before any test must skip NG grades and write R162 without waiting for R151.'
+    throw 'R152 for a confirmed tray before testing must write R162 once, without DT or starting a test.'
 }
-Assert-EventContains $earlyHost.Events 'R162=1' 'The event log must show R162 write and confirmation.'
+Invoke-Poll $earlyCoordinator
+if ($earlyPlc.R162Writes -ne 1) { throw 'A held R152 must not repeat a successful acknowledgement.' }
+$earlyPlc.R152 = $false
+$earlyPlc.R151 = $true
+Invoke-Poll $earlyCoordinator
+if ($earlyHost.InitialCalls -ne 1 -or $earlyPlc.R161Writes -ne 1) { throw 'Fresh R151 after R162 must start the test.' }
 
 $simultaneousPlc = [HandoffPlc]::new()
 $simultaneousHost = [HandoffHost]::new()
@@ -201,11 +263,25 @@ $simultaneousCoordinator = New-Coordinator $simultaneousPlc ([HandoffScanner]::n
 Prepare-TrayOnly $simultaneousCoordinator $simultaneousPlc
 $simultaneousPlc.R151 = $true
 $simultaneousPlc.R152 = $true
+$simultaneousPlc.FailR162Writes = 1
+Invoke-Poll $simultaneousCoordinator
+if ($simultaneousPlc.R162Writes -ne 0 -or $simultaneousPlc.GradeWrites.Count -ne 0 -or
+    $simultaneousPlc.R161Writes -ne 0 -or $simultaneousHost.InitialCalls -ne 0) {
+    throw 'An unconfirmed R162 must prevent a simultaneous R151 from starting measurement.'
+}
+Invoke-Poll $simultaneousCoordinator
 Invoke-Poll $simultaneousCoordinator
 if ($simultaneousPlc.R162Writes -ne 1 -or $simultaneousPlc.GradeWrites.Count -ne 0 -or
-    $simultaneousPlc.R161Writes -ne 1 -or $simultaneousHost.InitialCalls -ne 1 -or
-    $simultaneousPlc.Events.IndexOf('write:R162') -ge $simultaneousPlc.Events.IndexOf('write:R161')) {
-    throw 'Simultaneous R151/R152 must classify R152 before starting the newly requested test.'
+    $simultaneousHost.InitialCalls -ne 0) {
+    throw 'Retry R162 without DT writes or reusing an R151 held from before the acknowledgement.'
+}
+$simultaneousPlc.R152 = $false
+$simultaneousPlc.R151 = $false
+Invoke-Poll $simultaneousCoordinator
+$simultaneousPlc.R151 = $true
+Invoke-Poll $simultaneousCoordinator
+if ($simultaneousHost.InitialCalls -ne 1 -or $simultaneousPlc.R161Writes -ne 1) {
+    throw 'A fresh R151 must start the test after the R162 retry succeeds.'
 }
 
 $duringPlc = [HandoffPlc]::new()
@@ -231,12 +307,24 @@ if ($duringPlc.R161Writes -ne 1 -or $duringPlc.GradeWrites.Count -ne 1 -or
 Assert-EventContains $duringHost.Events 'R161=1' 'The event log must show R161 write and confirmation.'
 Assert-EventContains $duringHost.Events 'DT1002=2' 'The event log must identify the acknowledged NG grade address and value.'
 
+$saveFailPlc = [HandoffPlc]::new()
+$saveFailHost = [HandoffHost]::new()
+$saveFailHost.FailSave = $true
+$saveFailCoordinator = New-Coordinator $saveFailPlc ([HandoffScanner]::new()) $saveFailHost
+Start-TestCycle $saveFailCoordinator $saveFailPlc
+$saveFailPlc.R152 = $true
+Invoke-Poll $saveFailCoordinator
+if ($saveFailHost.SaveCalls -ne 1 -or $saveFailCoordinator.State.ToString() -ne 'Fault' -or
+    $saveFailPlc.R161Writes -ne 0 -or $saveFailPlc.R162Writes -ne 0) {
+    throw 'A failed local save must never write R161 or R162.'
+}
+
 $plc = [HandoffPlc]::new()
 $testHost = [HandoffHost]::new()
 $scanner = [HandoffScanner]::new()
 $coordinator = New-Coordinator $plc $scanner $testHost
 Start-TestCycle $coordinator $plc
-if ($coordinator.State.ToString() -ne 'Idle' -or -not $coordinator.IsCycleOccupied -or $plc.R160Writes -ne 1 -or
+if ($coordinator.State.ToString() -ne 'Idle' -or $plc.R160Writes -ne 1 -or
     $plc.R161Writes -ne 1 -or $plc.R152Reads -eq 0 -or $plc.GradeWrites.Count -ne 0 -or
     $plc.R162Writes -ne 0 -or $testHost.SaveCalls -ne 1) {
     throw 'R161 must follow saved test results; R152 must remain independently polled while waiting for NG handoff.'
@@ -245,7 +333,7 @@ $plc.R152 = $false
 $readsBeforeR152 = $plc.R151Reads
 Invoke-Poll $coordinator
 if ($plc.GradeWrites.Count -ne 0 -or $plc.R162Writes -ne 0 -or
-    $plc.R151Reads -ne ($readsBeforeR152 + 1) -or $coordinator.State.ToString() -ne 'Idle' -or -not $coordinator.IsCycleOccupied) {
+    $plc.R151Reads -ne ($readsBeforeR152 + 1) -or $coordinator.State.ToString() -ne 'Idle') {
     throw 'R152=0 must leave NG grades/R162 untouched while R150/R151/R152 continue independent polling.'
 }
 $plc.R152 = $true
@@ -334,6 +422,8 @@ $manualScanner.Code = ''
 $manualHost.ManualCode = 'BAD-LENGTH'
 $manualCoordinator = New-Coordinator $manualPlc $manualScanner $manualHost
 Invoke-Poll $manualCoordinator
+$manualPlc.R150 = $true
+Invoke-Poll $manualCoordinator
 if ($manualCoordinator.State.ToString() -ne 'WaitingFixturePressed' -or $manualHost.ManualPrompts -ne 2 -or
     $manualPlc.R160Writes -ne 1 -or $manualHost.PrepareCalls -ne 1) {
     throw 'An invalid scan must invoke manual entry and only prepare after a valid manual code.'
@@ -345,6 +435,8 @@ $cancelHost.CancelManual = $true
 $cancelScanner = [HandoffScanner]::new()
 $cancelScanner.Codes = [string[]]@('', 'TRAY-NEW')
 $cancelCoordinator = New-Coordinator $cancelPlc $cancelScanner $cancelHost
+Invoke-Poll $cancelCoordinator
+$cancelPlc.R150 = $true
 Invoke-Poll $cancelCoordinator
 if ($cancelCoordinator.State.ToString() -ne 'WaitingTrayScanRetry' -or $cancelHost.ManualPrompts -ne 1 -or
     $cancelPlc.R160Writes -ne 0 -or $cancelHost.PrepareCalls -ne 0) {

@@ -64,7 +64,7 @@ public sealed class RecoveryHost : IAutomaticTestHost {
     }
     public void RequestManualTrayCode(Action<string> accepted, Action cancelled) { throw new Exception("Unexpected manual barcode prompt."); }
     public void StartInitialPass(Action<TestPassResult> completed, Action<Exception> failed) { InitialCalls++; completed(new TestPassResult { Completed = true }); }
-    public void StartRetestPass(IReadOnlyList<int> channels, Action<TestPassResult> completed, Action<Exception> failed) { throw new Exception("Unexpected retest."); }
+    public void StartRetestPass(IReadOnlyList<int> channels, int retestRound, Action<TestPassResult> completed, Action<Exception> failed) { throw new Exception("Unexpected retest."); }
     public bool PublishFinalCycle(AutomaticTestCycle cycle) { return true; }
     public void ReportAutomaticStatus(string message) { Statuses.Add(message); }
     public void ReportAutomaticEvent(string message) {}

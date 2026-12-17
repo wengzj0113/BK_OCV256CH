@@ -175,7 +175,7 @@ Partial Class frmTest
         '
         'TimerTestProgress
         '
-        Me.TimerTestProgress.Interval = 1000
+        Me.TimerTestProgress.Interval = 100
         '
         'GroupBox3
         '
@@ -464,7 +464,6 @@ Partial Class frmTest
         Me.btnNGTest.TabIndex = 56
         Me.btnNGTest.Text = "NG点测试"
         Me.btnNGTest.UseVisualStyleBackColor = False
-        Me.btnNGTest.Visible = False
         '
         'Label3
         '

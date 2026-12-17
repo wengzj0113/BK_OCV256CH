@@ -7,6 +7,7 @@ Public Module Program
     Public Sub Main()
         TestManualCycleUsesOneSnapshotAndWaitsForR151()
         TestManualCycleUsesSharedNgSortingHandoff()
+        TestNgPointRetestReplacesPendingSortingAfterR161()
         TestManualStopCancelsQueuedInitialPass()
         TestManualPreparationFailureDoesNotConfirmTray()
         TestManualR160FailureDoesNotMeasure()
@@ -21,6 +22,35 @@ Public Module Program
         TestAutomaticEventLogWriterDoesNotBlockWhenDiskStalls()
         TestAutomaticEventLogWriterContinuesAfterWriteFailure()
         Console.WriteLine("PASS: manual/automatic unified PLC cycle runtime")
+    End Sub
+
+    Private Sub TestNgPointRetestReplacesPendingSortingAfterR161()
+        Dim plc As New FakePlc()
+        Dim host As New FakeHost With {.ManualMode = True, .NeedNgSorting = True, .ManualNgChannel = 1,
+                                      .AdditionalManualNgChannel = 256, .PointRetestNgChannel = 256}
+        Using coordinator = StartCoordinator(plc, New FakeScanner(), host, False)
+            Assert(coordinator.RequestManualCycle("TRAY-1", {1, 256}), "initial test request must be accepted")
+            InvokePoll(coordinator)
+            plc.R151 = True
+            InvokePoll(coordinator)
+            Assert(plc.R161WriteCount = 1, "initial test must complete through R161")
+
+            plc.R151 = False
+            Assert(coordinator.RequestNgPointRetest("TRAY-1", {256, 1}), "same tray point retest must be accepted")
+            InvokePoll(coordinator)
+            plc.R152 = True
+            InvokePoll(coordinator)
+            Assert(host.PointRetestChannels.Count = 0 AndAlso plc.R162WriteCount = 0, "early R152 must wait for the retest")
+            plc.FailR161Count = 1
+            plc.R151 = True
+            InvokePoll(coordinator)
+            Assert(host.PointRetestChannels.SequenceEqual({1, 256}), "both sparse NG points must reach the retest")
+            Assert(host.ManualPrepareCalls = 1 AndAlso host.PublishCalls = 2, "the retest must reuse tray preparation and publish once")
+            Assert(plc.NgSelectionWrites.Count = 0 AndAlso plc.R162WriteCount = 0, "sorting must wait for the retest R161 ACK")
+            InvokePoll(coordinator)
+            Assert(host.PublishCalls = 2 AndAlso plc.R161WriteCount = 3, "R161 retry must not republish the retest")
+            Assert(plc.NgSelectionWrites.SequenceEqual({256}) AndAlso plc.R162WriteCount = 1, "only the updated NG set may reach sorting")
+        End Using
     End Sub
 
     Private Sub TestAutomaticEventLogWriterRunsOffCallerThreadAndPreservesOrder()
@@ -115,7 +145,7 @@ Public Module Program
                 InvokePoll(coordinator)
             Next
 
-            Dim failureEvents = host.AutomaticEvents.Where(Function(message) message.Contains("PLC寄存器 R152 读取失败"))
+            Dim failureEvents = host.AutomaticEvents.Where(Function(message) message.Contains("PLC信号 R152 读取失败"))
             Assert(failureEvents.Count() = 2, "repeated R152 timeouts must be summarized instead of logged every poll")
             Assert(failureEvents.Last().Contains("连续失败 10 次"), "the timeout summary must include the consecutive failure count")
             Assert(host.ConnectionStatuses.SequenceEqual(New String() {"串口已开，待响应", "响应异常"}),
@@ -338,16 +368,19 @@ Public Module Program
     End Sub
 
     Private Sub TestAutomaticCycleStillUsesScannerAndR150()
-        Dim plc As New FakePlc() With {.R150 = True}
+        Dim plc As New FakePlc()
         Dim scanner As New FakeScanner() With {.TrayCode = "TRAY-1"}
         Dim host As New FakeHost() With {.AutomaticMode = True, .ManualMode = False}
         Dim coordinator As PlcAutomaticTestCoordinator = StartCoordinator(plc, scanner, host, True)
         Try
+            InvokePoll(coordinator) ' Establish the all-low startup baseline.
+            plc.R150 = True
             InvokePoll(coordinator)
             Assert(plc.R150ReadCount > 0 AndAlso plc.R151ReadCount > 0 AndAlso scanner.OpenCount = 1 AndAlso scanner.ScanCount = 1,
                    "automatic entry must retain R150/R151 and scanner behavior")
             Assert(host.AutomaticPrepareCalls = 1 AndAlso plc.R160WriteCount = 1, "automatic entry must still prepare then confirm the scanned tray")
             Assert(host.AutomaticInitialCalls = 0, "automatic mode must also wait for R151 after sending R160")
+            plc.R150 = False
             plc.R151 = True
             InvokePoll(coordinator)
             Assert(host.AutomaticInitialCalls = 1 AndAlso host.PublishCalls = 1, "automatic entry must use the shared initial-pass and publish path")
@@ -397,6 +430,7 @@ Public NotInheritable Class FakePlc
     Public Property R162WriteCount As Integer
     Public Property OpenCount As Integer
     Public Property FailR160Count As Integer
+    Public Property FailR161Count As Integer
     Public Property DuringR160Write As Action
     Public Property FailR151Count As Integer
     Public Property FailR152Count As Integer
@@ -445,6 +479,10 @@ Public NotInheritable Class FakePlc
     End Sub
     Public Sub WriteR161() Implements IPlcAutomationClient.WriteR161
         R161WriteCount += 1
+        If FailR161Count > 0 Then
+            FailR161Count -= 1
+            Throw New TimeoutException("simulated R161 ACK timeout")
+        End If
     End Sub
     Public Sub WriteR162() Implements IPlcAutomationClient.WriteR162
         R162WriteCount += 1
@@ -481,12 +519,16 @@ End Class
 Public NotInheritable Class FakeHost
     Implements IAutomaticTestHost
     Implements IManualTestHost
+    Implements IManualNgPointRetestHost
 
     Public Property AutomaticMode As Boolean
     Public Property ManualMode As Boolean
     Public Property PreparationFailure As Exception
     Public Property NeedNgSorting As Boolean
     Public Property ManualNgChannel As Integer
+    Public Property AdditionalManualNgChannel As Integer
+    Public Property PointRetestNgChannel As Integer
+    Public Property PointRetestChannels As New List(Of Integer)()
     Public Property ManualPrepareCalls As Integer
     Public Property AutomaticPrepareCalls As Integer
     Public Property ManualInitialCalls As Integer
@@ -531,7 +573,7 @@ Public NotInheritable Class FakeHost
         AutomaticInitialCalls += 1
         completed(New TestPassResult With {.Completed = True})
     End Sub
-    Public Sub StartRetestPass(ByVal channels As IReadOnlyList(Of Integer), ByVal completed As Action(Of TestPassResult), ByVal failed As Action(Of Exception)) Implements IAutomaticTestHost.StartRetestPass
+    Public Sub StartRetestPass(ByVal channels As IReadOnlyList(Of Integer), ByVal retestRound As Integer, ByVal completed As Action(Of TestPassResult), ByVal failed As Action(Of Exception)) Implements IAutomaticTestHost.StartRetestPass
         Throw New InvalidOperationException("Unexpected automatic retest")
     End Sub
     Public Function PublishFinalCycle(ByVal cycle As AutomaticTestCycle) As Boolean Implements IAutomaticTestHost.PublishFinalCycle
@@ -569,6 +611,9 @@ Public NotInheritable Class FakeHost
                 If ManualNgChannel > 0 Then
                     result.Results.Add(New ChannelTestResult With {.ChannelNumber = ManualNgChannel, .IsNg = True})
                 End If
+                If AdditionalManualNgChannel > 0 Then
+                    result.Results.Add(New ChannelTestResult With {.ChannelNumber = AdditionalManualNgChannel, .IsNg = True})
+                End If
                 completed(result)
             End Sub
         If DelayManualStart Then
@@ -576,6 +621,20 @@ Public NotInheritable Class FakeHost
         Else
             startPass()
         End If
+    End Sub
+
+    Public Sub StartNgPointRetest(ByVal trayCode As String,
+                                  ByVal channels As IReadOnlyList(Of Integer),
+                                  ByVal canStart As Func(Of Boolean),
+                                  ByVal completed As Action(Of TestPassResult),
+                                  ByVal failed As Action(Of Exception)) Implements IManualNgPointRetestHost.StartNgPointRetest
+        If Not canStart() Then Return
+        PointRetestChannels = channels.ToList()
+        Dim result As New TestPassResult With {.Completed = True}
+        For Each channel In channels
+            result.Results.Add(New ChannelTestResult With {.ChannelNumber = channel, .IsNg = channel = PointRetestNgChannel})
+        Next
+        completed(result)
     End Sub
 
     Private pendingManualStart As Action

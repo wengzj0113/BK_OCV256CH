@@ -283,7 +283,8 @@ Public Class SerialMiddleMachineClient
     Public Function RunPlan(plan As MiddleMachineChannelPlan,
                              Optional timeoutMs As Integer = DefaultTestTimeoutMs,
                              Optional speedValue As UShort = 3,
-                             Optional cancellationRequested As Func(Of Boolean) = Nothing) As UShort
+                             Optional cancellationRequested As Func(Of Boolean) = Nothing,
+                             Optional acquisitionStarted As Action = Nothing) As UShort
         TraceMessage("RunPlan: " & DescribePlan(plan))
         ThrowIfCancellationRequested(cancellationRequested)
         EnsureOpen()
@@ -291,6 +292,7 @@ Public Class SerialMiddleMachineClient
         ConfigurePlan(plan, speedValue)
         ThrowIfCancellationRequested(cancellationRequested)
         StartTest()
+        If acquisitionStarted IsNot Nothing Then acquisitionStarted()
         Return WaitForCompletion(timeoutMs, cancellationRequested)
     End Function
 

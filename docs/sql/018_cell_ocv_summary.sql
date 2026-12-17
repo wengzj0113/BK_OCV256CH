@@ -4,6 +4,9 @@ GO
 SET ANSI_NULLS ON;
 SET QUOTED_IDENTIFIER ON;
 GO
+IF COL_LENGTH(N'dbo.TestResult', N'MeasuredAt') IS NULL
+    ALTER TABLE dbo.TestResult ADD MeasuredAt datetime2(3) NULL;
+GO
 IF OBJECT_ID(N'dbo.CellOcvSummary', N'U') IS NULL
 BEGIN
     CREATE TABLE dbo.CellOcvSummary
@@ -229,17 +232,18 @@ BEGIN
             CalibrationValueMilliohm = n.CalibrationValueMilliohm, FinalResistanceMilliohm = n.FinalResistanceMilliohm,
             VoltageLowerLimit = @VoltageLower, VoltageUpperLimit = @VoltageUpper,
             ResistanceLowerLimit = @ResistanceLower, ResistanceUpperLimit = @ResistanceUpper,
-            IsNg = n.IsNg, NgReason = n.NgReason, ResultSource = n.ResultSource, UpdatedAt = SYSDATETIME()
+            IsNg = n.IsNg, NgReason = n.NgReason, ResultSource = n.ResultSource,
+            MeasuredAt = @StageTestTime, UpdatedAt = SYSDATETIME()
         FROM dbo.TestResult tr
         INNER JOIN @Existing e ON e.TestResultId = tr.TestResultId AND e.TestResultId = e.CanonicalId
         INNER JOIN @Normalized n ON n.BatteryCode = e.BatteryCode;
         INSERT dbo.TestResult
         (TestTaskId, TrayId, TrayCode, OcvStageId, ChannelNo, BatteryCode, ExecutionOrder,
          VoltageVolt, RawResistanceMilliohm, CalibrationValueMilliohm, FinalResistanceMilliohm,
-         VoltageLowerLimit, VoltageUpperLimit, ResistanceLowerLimit, ResistanceUpperLimit, IsNg, NgReason, ResultSource)
+         VoltageLowerLimit, VoltageUpperLimit, ResistanceLowerLimit, ResistanceUpperLimit, IsNg, NgReason, ResultSource, MeasuredAt)
         SELECT @TestTaskId, @TrayId, @TrayCode, @OcvStageId, n.ChannelNo, n.BatteryCode, n.ExecutionOrder,
                n.VoltageVolt, n.RawResistanceMilliohm, n.CalibrationValueMilliohm, n.FinalResistanceMilliohm,
-               @VoltageLower, @VoltageUpper, @ResistanceLower, @ResistanceUpper, n.IsNg, n.NgReason, n.ResultSource
+               @VoltageLower, @VoltageUpper, @ResistanceLower, @ResistanceUpper, n.IsNg, n.NgReason, n.ResultSource, @StageTestTime
         FROM @Normalized n WHERE NOT EXISTS (SELECT 1 FROM dbo.TestResult tr WHERE tr.BatteryCode = n.BatteryCode);
         EXEC dbo.usp_UpsertCellOcvSummary @TestTaskId=@TestTaskId, @StageTestTime=@StageTestTime, @Channels=@Results;
         UPDATE dbo.TestTask SET Status = CASE WHEN Status = N'Created' THEN N'Running' ELSE Status END,
@@ -334,6 +338,7 @@ BEGIN
                 CalibrationValueMilliohm = @CalibrationValueMilliohm,
                 FinalResistanceMilliohm = @RetestFinalResistanceMilliohm,
                 IsNg = CASE WHEN @RetestResult = N'NG' THEN 1 ELSE 0 END,
+                MeasuredAt = @RetestTime,
                 UpdatedAt = sysdatetime(),
                 ResultSource = N'NgRetest'
             FROM dbo.TestResult tr
@@ -412,5 +417,61 @@ BEGIN
                @ErrorState = ERROR_STATE();
         RAISERROR(N'%s', @ErrorSeverity, @ErrorState, @ErrorMessage);
     END CATCH
+END
+GO
+
+IF OBJECT_ID(N'dbo.usp_GetTrayResultsByDate', N'P') IS NULL
+    EXEC(N'CREATE PROCEDURE dbo.usp_GetTrayResultsByDate AS RETURN 0;');
+GO
+ALTER PROCEDURE dbo.usp_GetTrayResultsByDate
+    @StartTime datetime2(3),
+    @EndTime datetime2(3),
+    @OcvStageCode nvarchar(20) = NULL,
+    @DebugMode bit = 0,
+    @TrayCode nvarchar(100) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    ;WITH CompletedTasks AS
+    (
+        SELECT tt.TestTaskId, t.TrayCode, os.StageCode, tt.StartTime, tt.EndTime,
+               ROW_NUMBER() OVER (
+                   PARTITION BY tt.TrayId, tt.OcvStageId
+                   ORDER BY tt.EndTime DESC, tt.TestTaskId DESC
+               ) AS SelectionOrder
+        FROM dbo.TestTask tt
+        INNER JOIN dbo.Tray t ON t.TrayId = tt.TrayId
+        INNER JOIN dbo.OcvStage os ON os.OcvStageId = tt.OcvStageId
+        WHERE tt.Status = N'Completed'
+          AND tt.EndTime >= @StartTime AND tt.EndTime < @EndTime
+          AND (@TrayCode IS NULL OR t.TrayCode = @TrayCode)
+          AND (@OcvStageCode IS NULL OR os.StageCode = @OcvStageCode)
+          AND ((@DebugMode = 1 AND tt.TestType = N'Debug')
+               OR (@DebugMode = 0 AND tt.TestType <> N'Debug'))
+          AND EXISTS (SELECT 1 FROM dbo.TestResult tr WHERE tr.TestTaskId = tt.TestTaskId)
+    )
+    SELECT ct.TrayCode, ct.StageCode AS OcvStage, tr.ChannelNo,
+           COALESCE(tr.BatteryCode, tc.BatteryCode) AS BatteryCode,
+           tr.VoltageVolt, tr.FinalResistanceMilliohm,
+           COALESCE(tr.MeasuredAt,
+               CASE WHEN stage.Voltage = tr.VoltageVolt
+                     AND stage.Resistance = tr.FinalResistanceMilliohm
+                     AND stage.TestTime >= ct.StartTime
+                     AND stage.TestTime <= CASE WHEN tr.ResultSource = N'NgRetest' THEN tr.UpdatedAt ELSE ct.EndTime END
+                    THEN stage.TestTime END) AS MeasuredAt
+    FROM CompletedTasks ct
+    LEFT JOIN dbo.TestResult tr ON @TrayCode IS NOT NULL AND tr.TestTaskId = ct.TestTaskId
+    LEFT JOIN dbo.TrayCell tc ON tc.TrayId = tr.TrayId AND tc.ChannelNo = tr.ChannelNo AND tc.IsActive = 1
+    LEFT JOIN dbo.CellOcvSummary summary ON tr.MeasuredAt IS NULL
+         AND summary.BatteryCode = COALESCE(tr.BatteryCode, tc.BatteryCode)
+         AND summary.TrayCode = ct.TrayCode AND summary.ChannelNo = tr.ChannelNo
+    CROSS APPLY (SELECT
+        CASE ct.StageCode WHEN N'OCV0' THEN summary.Vol0 WHEN N'OCV1' THEN summary.Vol1 WHEN N'OCV2' THEN summary.Vol2 END,
+        CASE ct.StageCode WHEN N'OCV0' THEN summary.Res0 WHEN N'OCV1' THEN summary.Res1 WHEN N'OCV2' THEN summary.Res2 END,
+        CASE ct.StageCode WHEN N'OCV0' THEN summary.Time0 WHEN N'OCV1' THEN summary.Time1 WHEN N'OCV2' THEN summary.Time2 END
+    ) stage(Voltage, Resistance, TestTime)
+    WHERE ct.SelectionOrder = 1
+    ORDER BY ct.TrayCode, ct.StageCode, tr.ChannelNo;
 END
 GO

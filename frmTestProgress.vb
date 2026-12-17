@@ -27,23 +27,23 @@ Public Partial Class frmTestProgress
         End If
 
         Dim stageText As String = GetStageText(snapshot.Stage)
-        lblProgressStage.Text = stageText
+        lblProgressStage.Text = If(snapshot.RetestTitle.Length > 0, snapshot.RetestTitle, stageText)
         lblProgressCount.Text = String.Format("通道：{0}/{1}", snapshot.CompletedCount, snapshot.TotalCount)
         lblProgressElapsed.Text = "用时 " & FormatTime(snapshot.Elapsed)
 
-        If snapshot.EstimatedRemaining.HasValue Then
-            lblProgressEta.Text = "剩余 " & FormatTime(snapshot.EstimatedRemaining.Value)
-        ElseIf snapshot.Stage = TestProgressStage.Idle OrElse
-               snapshot.Stage = TestProgressStage.WaitingForRetestDecision OrElse
-               snapshot.Stage = TestProgressStage.Completed OrElse
-               snapshot.Stage = TestProgressStage.Failed OrElse
-               snapshot.Stage = TestProgressStage.Canceled Then
-            lblProgressEta.Text = "剩余 --"
+        Dim waitingForResults As Boolean = snapshot.EstimatedRemaining.HasValue AndAlso snapshot.EstimatedRemaining.Value = TimeSpan.Zero
+        If waitingForResults Then
+            lblProgressEta.Text = "等待仪表回传"
+        ElseIf snapshot.EstimatedRemaining.HasValue Then
+            Dim remainingSeconds As Double = snapshot.EstimatedRemaining.Value.TotalSeconds
+            lblProgressEta.Text = If(remainingSeconds < 1, "剩余 <1 秒",
+                                     "剩余 " & FormatTime(TimeSpan.FromSeconds(Math.Ceiling(remainingSeconds))))
         Else
-            lblProgressEta.Text = "剩余计算中"
+            lblProgressEta.Text = "剩余 --"
         End If
 
-        Dim message As String = If(String.IsNullOrWhiteSpace(snapshot.Message), stageText, snapshot.Message)
+        Dim message As String = If(waitingForResults, "预计采集时间已到，等待仪表回传结果",
+                                   If(String.IsNullOrWhiteSpace(snapshot.Message), stageText, snapshot.Message))
         lblProgressDetail.Text = message
         If Not String.Equals(lastMessage, message, StringComparison.Ordinal) Then
             If txtProgressLog.TextLength > 0 Then txtProgressLog.AppendText(Environment.NewLine)
@@ -51,14 +51,7 @@ Public Partial Class frmTestProgress
             lastMessage = message
         End If
 
-        If snapshot.Stage = TestProgressStage.Idle OrElse
-           snapshot.Stage = TestProgressStage.Completed OrElse
-           snapshot.Stage = TestProgressStage.Failed Then
-            progressTest.Style = ProgressBarStyle.Continuous
-        Else
-            progressTest.Style = ProgressBarStyle.Continuous
-        End If
-        progressTest.Value = Math.Max(0, Math.Min(100, snapshot.ProgressPercent))
+        progressTest.Value = snapshot.ProgressPercent
         lblProgressStage.ForeColor = GetStageColor(snapshot.Stage)
         btnClose.Enabled = snapshot.Stage = TestProgressStage.Completed OrElse
                            snapshot.Stage = TestProgressStage.Failed OrElse

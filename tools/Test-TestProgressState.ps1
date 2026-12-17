@@ -20,14 +20,14 @@ foreach ($member in @('CompletedCount', 'TotalCount', 'Elapsed', 'EstimatedRemai
     }
 }
 
-foreach ($method in @('Reset', 'Begin', 'SetStage', 'Advance', 'Complete', 'Fail', 'CreateSnapshot')) {
+foreach ($method in @('Reset', 'Begin', 'SetStage', 'StartAcquisition', 'ReceiveResults', 'Complete', 'Fail', 'CreateSnapshot')) {
     if ($source -notmatch "\b$method\b") {
         throw "Test progress method '$method' is missing."
     }
 }
 
 if ($source -notmatch 'EstimatedRemaining[\s\S]*Nothing') {
-    throw 'ETA must remain unknown until a progress sample exists.'
+    throw 'ETA must remain unknown outside active acquisition.'
 }
 
 Write-Output 'Test progress state contract: PASS'

@@ -31,6 +31,8 @@ End Enum
 Public Class AutomaticTestCycle
     Public Property TrayCode As String
     Public Property IsManualCycle As Boolean
+    Public Property IsNgPointRetest As Boolean
+    Public Property NgPointFixtureDeadlineUtc As DateTime
     Public Property MeasurementChannels As IReadOnlyList(Of Integer) = New List(Of Integer)().AsReadOnly()
     Public Property NeedNgRetest As Boolean
     Public Property RequiresNgSorting As Boolean
@@ -48,6 +50,8 @@ Public Class AutomaticTestCycle
     Public Sub Reset()
         TrayCode = String.Empty
         IsManualCycle = False
+        IsNgPointRetest = False
+        NgPointFixtureDeadlineUtc = DateTime.MinValue
         MeasurementChannels = New List(Of Integer)().AsReadOnly()
         NeedNgRetest = False
         RequiresNgSorting = False

@@ -57,7 +57,7 @@ public sealed class FakeHost : IAutomaticTestHost {
         InitialCalls++;
         completed(new TestPassResult { Completed = true, Results = new List<ChannelTestResult> { new ChannelTestResult { ChannelNumber = 1, IsNg = true } } });
     }
-    public void StartRetestPass(IReadOnlyList<int> channels, Action<TestPassResult> completed, Action<Exception> failed) {
+    public void StartRetestPass(IReadOnlyList<int> channels, int retestRound, Action<TestPassResult> completed, Action<Exception> failed) {
         RetestCalls++;
         if (channels.Count != 1 || channels[0] != 1) throw new Exception("wrong retest set");
         completed(new TestPassResult { Completed = true, Results = new List<ChannelTestResult> { new ChannelTestResult { ChannelNumber = 1, IsNg = RetestStillNg } } });

@@ -17,6 +17,7 @@ Partial Class BottomStatusControl
     Private Sub InitializeComponent()
         Me.components = New System.ComponentModel.Container()
         Me.statusLayout = New System.Windows.Forms.TableLayoutPanel()
+        Me.retestLabel = New System.Windows.Forms.Label()
         Me.stationLabel = New System.Windows.Forms.Label()
         Me.controlBoardLabel = New System.Windows.Forms.Label()
         Me.plcLabel = New System.Windows.Forms.Label()
@@ -94,21 +95,31 @@ Partial Class BottomStatusControl
         Me.statusLayout.ColumnStyles.Add(New System.Windows.Forms.ColumnStyle(System.Windows.Forms.SizeType.Percent, 11.0!))
         Me.statusLayout.ColumnStyles.Add(New System.Windows.Forms.ColumnStyle(System.Windows.Forms.SizeType.Percent, 12.0!))
         Me.statusLayout.ColumnStyles.Add(New System.Windows.Forms.ColumnStyle(System.Windows.Forms.SizeType.Percent, 10.0!))
-        Me.statusLayout.Controls.Add(Me.stationLabel, 0, 0)
-        Me.statusLayout.Controls.Add(Me.controlBoardLabel, 1, 0)
-        Me.statusLayout.Controls.Add(Me.plcLabel, 2, 0)
-        Me.statusLayout.Controls.Add(Me.voltageLabel, 3, 0)
-        Me.statusLayout.Controls.Add(Me.resistanceLabel, 4, 0)
-        Me.statusLayout.Controls.Add(Me.databaseLabel, 5, 0)
-        Me.statusLayout.Controls.Add(Me.mesLabel, 6, 0)
-        Me.statusLayout.Controls.Add(Me.userLabel, 7, 0)
-        Me.statusLayout.Controls.Add(Me.timeLabel, 8, 0)
+        Me.retestLabel.AutoEllipsis = True
+        Me.retestLabel.Dock = System.Windows.Forms.DockStyle.Fill
+        Me.retestLabel.Font = New System.Drawing.Font("Microsoft YaHei UI", 10.0!, System.Drawing.FontStyle.Bold)
+        Me.retestLabel.ForeColor = System.Drawing.Color.White
+        Me.retestLabel.Name = "retestLabel"
+        Me.retestLabel.TextAlign = System.Drawing.ContentAlignment.MiddleLeft
+        Me.retestLabel.Visible = False
+        Me.statusLayout.Controls.Add(Me.retestLabel, 0, 0)
+        Me.statusLayout.SetColumnSpan(Me.retestLabel, 9)
+        Me.statusLayout.Controls.Add(Me.stationLabel, 0, 1)
+        Me.statusLayout.Controls.Add(Me.controlBoardLabel, 1, 1)
+        Me.statusLayout.Controls.Add(Me.plcLabel, 2, 1)
+        Me.statusLayout.Controls.Add(Me.voltageLabel, 3, 1)
+        Me.statusLayout.Controls.Add(Me.resistanceLabel, 4, 1)
+        Me.statusLayout.Controls.Add(Me.databaseLabel, 5, 1)
+        Me.statusLayout.Controls.Add(Me.mesLabel, 6, 1)
+        Me.statusLayout.Controls.Add(Me.userLabel, 7, 1)
+        Me.statusLayout.Controls.Add(Me.timeLabel, 8, 1)
         Me.statusLayout.Dock = System.Windows.Forms.DockStyle.Fill
         Me.statusLayout.Location = New System.Drawing.Point(24, 0)
         Me.statusLayout.Margin = New System.Windows.Forms.Padding(0)
         Me.statusLayout.Name = "statusLayout"
         Me.statusLayout.Padding = New System.Windows.Forms.Padding(0)
-        Me.statusLayout.RowCount = 1
+        Me.statusLayout.RowCount = 2
+        Me.statusLayout.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.Absolute, 0.0!))
         Me.statusLayout.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.Percent, 100.0!))
         Me.statusLayout.Size = New System.Drawing.Size(952, 40)
         Me.statusLayout.TabIndex = 0
@@ -123,6 +134,7 @@ Partial Class BottomStatusControl
     End Sub
 
     Private statusLayout As System.Windows.Forms.TableLayoutPanel
+    Private retestLabel As System.Windows.Forms.Label
     Private stationLabel As System.Windows.Forms.Label
     Private controlBoardLabel As System.Windows.Forms.Label
     Private plcLabel As System.Windows.Forms.Label

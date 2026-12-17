@@ -179,6 +179,7 @@ Public Class frmInquery
         Try
             Me.Cursor = Cursors.WaitCursor
             strTray = Trim(txtTray.Text)
+            lstTray.ClearSelected()
             If strTray = "" Then
                 MsgBox("请输入有效的托盘编码！", vbOKOnly, "提示")
             End If
@@ -188,13 +189,12 @@ Public Class frmInquery
             '*************************************
         Catch
         Finally
-            lstTray.ClearSelected()
             Me.Cursor = Cursors.Default
         End Try
     End Sub
     Public Sub freshTray(ByVal strTray As String)
 
-        If currentOCVNum <> 1 AndAlso currentOCVNum <> 2 Then
+        If GetCurrentOcvStageCode() Is Nothing Then
             MsgBox("当前OCV类型无效，无法查询托盘数据。", vbOKOnly, "提示")
             Exit Sub
         End If
@@ -311,8 +311,7 @@ Public Class frmInquery
         End If
 
         Try
-            Dim service As New OcvDataService()
-            Dim table As System.Data.DataTable = service.GetTrayLatestStageResults(trayCode, GetCurrentOcvStageCode(), chkDebugResults.Checked)
+            Dim table As DataTable = LoadResultsForSelectedDate(trayCode)
             If table Is Nothing OrElse table.Rows.Count = 0 Then
                 Return False
             End If
@@ -330,8 +329,8 @@ Public Class frmInquery
                 If Not IsDBNull(row("FinalResistanceMilliohm")) Then
                     DGVbar.Item(stageColumnOffset + 1, gridIndex).Value = Round(Convert.ToDouble(row("FinalResistanceMilliohm")), 4).ToString()
                 End If
-                If Not IsDBNull(row("ResultCreatedAt")) Then
-                    DGVbar.Item(stageColumnOffset + 2, gridIndex).Value = row("ResultCreatedAt")
+                If Not IsDBNull(row("MeasuredAt")) Then
+                    DGVbar.Item(stageColumnOffset + 2, gridIndex).Value = row("MeasuredAt")
                 End If
             Next
 
@@ -344,18 +343,22 @@ Public Class frmInquery
         End Try
     End Function
 
+    Private Function LoadResultsForSelectedDate(ByVal trayCode As String) As DataTable
+        Dim startTime As DateTime = DateTimePicker1.Value.Date
+        Using service As New OcvDataService()
+            Return service.GetTrayResultsByDate(trayCode, startTime, startTime.AddDays(1),
+                                                GetCurrentOcvStageCode(), chkDebugResults.Checked)
+        End Using
+    End Function
+
     Private Sub LoadTrayListFromOcvData(ByVal showError As Boolean)
         Try
-            Dim startTime As DateTime = DateTimePicker1.Value.Date
-            Dim endTime As DateTime = startTime.AddDays(1)
-            Dim service As New OcvDataService()
-            Dim table As System.Data.DataTable = service.GetTrayListByDate(startTime, endTime, GetCurrentOcvStageCode(), chkDebugResults.Checked)
-
             lstTray.Items.Clear()
-            For Each row As System.Data.DataRow In table.Rows
-                If Not IsDBNull(row("TrayCode")) AndAlso Convert.ToString(row("TrayCode")).Trim() <> "" Then
-                    lstTray.Items.Add(Convert.ToString(row("TrayCode")))
-                End If
+            If GetCurrentOcvStageCode() Is Nothing Then Return
+
+            Dim table As DataTable = LoadResultsForSelectedDate(Nothing)
+            For Each row As DataRow In table.Rows
+                lstTray.Items.Add(Convert.ToString(row("TrayCode")))
             Next
         Catch ex As Exception
             If showError Then
@@ -564,6 +567,8 @@ Public Class frmInquery
     End Sub
 
     Private Sub DateTimePicker1_ValueChanged(sender As Object, e As EventArgs) Handles DateTimePicker1.ValueChanged
+        Dim trayCode As String = If(lstTray.SelectedIndex >= 0, lstTray.Text, txtTray.Text.Trim())
         LoadTrayListFromOcvData(True)
+        freshTray(trayCode)
     End Sub
 End Class

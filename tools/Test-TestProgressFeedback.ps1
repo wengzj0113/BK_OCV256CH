@@ -16,10 +16,15 @@ foreach ($method in @('BeginTestProgress', 'PublishTestProgress', 'CompleteTestP
     }
 }
 
-foreach ($stage in @('CreatingTask', 'Preparing', 'Testing', 'CollectingResults', 'Saving', 'Uploading')) {
+foreach ($stage in @('CreatingTask', 'Preparing', 'CollectingResults', 'Saving', 'Uploading')) {
     if ($frmTest -notmatch "TestProgressStage\.$stage") {
         throw "frmTest does not publish stage '$stage'."
     }
+}
+
+if ($frmTest -notmatch 'acquisitionStarted:=onAcquisitionStarted' -or
+    $frmTest -notmatch 'resultsReceived:=onResultsReceived') {
+    throw 'Measurement callbacks must drive acquisition timing and result counts.'
 }
 
 if ($frmTest -notmatch 'TimerTestProgress_Tick') {

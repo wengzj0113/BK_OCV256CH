@@ -45,9 +45,11 @@ Friend Class FormalTestRunner
                                          Optional timeoutMs As Integer = 300000,
                                          Optional operationName As String = "正式测试",
                                          Optional cancellationRequested As Func(Of Boolean) = Nothing,
-                                         Optional calibrationSnapshot As CalibrationSnapshot = Nothing) As TestChannelSelection
+                                         Optional calibrationSnapshot As CalibrationSnapshot = Nothing,
+                                         Optional acquisitionStarted As Action = Nothing,
+                                         Optional resultsReceived As Action(Of Integer) = Nothing) As TestChannelSelection
         Dim selection As TestChannelSelection = channelPlanService.BuildSparseSelection(channelNumbers)
-        RunTwoPassMeasurement(selection, timeoutMs, operationName, cancellationRequested, calibrationSnapshot)
+        RunTwoPassMeasurement(selection, timeoutMs, operationName, cancellationRequested, calibrationSnapshot, acquisitionStarted, resultsReceived)
         Return selection
     End Function
 
@@ -63,7 +65,9 @@ Friend Class FormalTestRunner
                                      Optional timeoutMs As Integer = 300000,
                                      Optional operationName As String = "正式测试",
                                      Optional cancellationRequested As Func(Of Boolean) = Nothing,
-                                     Optional calibrationSnapshot As CalibrationSnapshot = Nothing)
+                                     Optional calibrationSnapshot As CalibrationSnapshot = Nothing,
+                                     Optional acquisitionStarted As Action = Nothing,
+                                     Optional resultsReceived As Action(Of Integer) = Nothing)
         If selection Is Nothing Then
             Throw New ArgumentNullException("selection")
         End If
@@ -104,7 +108,7 @@ Friend Class FormalTestRunner
                 Throw New InvalidOperationException("34461 failed to enter external trigger waiting state.")
             End If
 
-            middleMachine.RunPlan(selection.ToMiddleMachinePlan(), timeoutMs, rateProfile.ControllerSpeedValue, cancellationRequested)
+            middleMachine.RunPlan(selection.ToMiddleMachinePlan(), timeoutMs, rateProfile.ControllerSpeedValue, cancellationRequested, acquisitionStarted)
 
             If Trans_ReadCachedData_3562(hiokiReadCount, hiokiVoltages, hiokiResistances) <> 0 Then
                 Throw New InvalidOperationException("3562 cached data read failed.")
@@ -125,6 +129,7 @@ Friend Class FormalTestRunner
             End If
             Dim applyResults As Action = Sub()
                                              resultMapper.Apply(selection, hiokiResistances, dmmVoltages, runCalibrationSnapshot, RecieveData)
+                                             If resultsReceived IsNot Nothing Then resultsReceived(selection.SelectedPhysicalChannels.Count)
                                          End Sub
             If applyResultsOnUi Is Nothing Then
                 applyResults()

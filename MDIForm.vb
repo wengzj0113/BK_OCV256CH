@@ -975,9 +975,13 @@ Public Class MDIForm
         Try
             Me.BeginInvoke(New Action(Sub()
                                           OnLineTest_Click(sender, e)
-                                          '窗体已经显示并完成首个 MDI 子窗体创建后，可靠启动设备/数据库检查。
-                                          '不能只依赖 frmTest.Paint：MDI 子窗体首次显示时该事件可能不会再次触发。
-                                          StartExternalDeviceChecksAsync()
+                                          '测试页先启动自动PLC轮询，再启动常规设备检查。首次Paint并非总会触发。
+                                          Dim testPage = MdiChildren.OfType(Of frmTest)().FirstOrDefault(Function(page) Not page.IsDisposed)
+                                          If testPage IsNot Nothing Then
+                                              testPage.ScheduleDeferredStartupWork()
+                                          Else
+                                              StartExternalDeviceChecksAsync()
+                                          End If
                                           'frmTest 在此回调中才真正创建并最大化;再排队一次,确保它读取到
                                           'Shown 完成后的最终 MdiClient 客户区,而不是创建瞬间的旧尺寸。
                                           Me.BeginInvoke(New MethodInvoker(AddressOf NormalizeInitialMdiChildLayout))

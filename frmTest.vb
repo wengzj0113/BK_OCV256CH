@@ -11,7 +11,7 @@ Imports MpFByteArrDLL
 Imports File = System.IO.File
 Imports Timer = System.Timers.Timer
 Public Class frmTest
-    Implements IAutomaticTestHost, IManualTestHost, IPreparedTrayChannelsProvider, IPlcSmokeMonitorHost
+    Implements IAutomaticTestHost, IManualTestHost, IManualNgPointRetestHost, IPreparedTrayChannelsProvider, IPlcSmokeMonitorHost
     Dim PaintFlag As Boolean
     Dim objOLECommamd As OleDb.OleDbCommand
     Dim intNumber As Short
@@ -79,8 +79,9 @@ Public Class frmTest
     Private trayScannerClient As ITrayScannerClient
     Private plcAutomaticCoordinator As PlcAutomaticTestCoordinator
     Private automaticTestPassInProgress As Boolean
-    Private manualNgRetestCancellation As System.Threading.CancellationTokenSource
-    Private Const ManualNgFixturePressTimeoutMs As Integer = 30000
+    Private ngPointTrayCode As String = String.Empty
+    Private ngPointStage As Integer
+    Private ReadOnly ngPointChannels As New HashSet(Of Integer)()
     Private activeTrayPlan As TrayTestPlan
     Private activeTrayDebugMode As Boolean
     Private pendingTraySkipNotice As String = String.Empty
@@ -95,13 +96,10 @@ Public Class frmTest
         System.Threading.Volatile.Write(blstop, value)
     End Sub
 
-    Private Sub CancelPendingManualNgRetest()
-        Dim cancellation As System.Threading.CancellationTokenSource = manualNgRetestCancellation
-        If cancellation Is Nothing Then Return
-        Try
-            cancellation.Cancel()
-        Catch ex As ObjectDisposedException
-        End Try
+    Private Sub ClearNgPointContext()
+        ngPointTrayCode = String.Empty
+        ngPointStage = 0
+        ngPointChannels.Clear()
     End Sub
 
     Public ReadOnly Property CurrentAlarmValue As Integer
@@ -180,7 +178,7 @@ Public Class frmTest
         '****************************
         '刷新界面
         If Pic_Bat IsNot Nothing AndAlso Pic_Bat.Visible Then
-            FreshBat(0, 0, intNumber, RecieveData, 1)
+            FreshBat(0, RecieveData, 1)
         End If
         StartupTiming.Mark("frmTest-overview-begin")
         RefreshChannelOverview()
@@ -218,8 +216,11 @@ Public Class frmTest
         If firstPaintRecorded Then Return
         firstPaintRecorded = True
         StartupTiming.Mark("frmTest-first-paint")
+        ScheduleDeferredStartupWork()
+    End Sub
 
-        If deferredStartupScheduled OrElse Not IsHandleCreated Then Return
+    Friend Sub ScheduleDeferredStartupWork()
+        If deferredStartupScheduled OrElse ApplicationShuttingDown OrElse IsDisposed OrElse Not IsHandleCreated Then Return
         deferredStartupScheduled = True
         BeginInvoke(New MethodInvoker(AddressOf StartDeferredStartupWork))
     End Sub
@@ -231,8 +232,9 @@ Public Class frmTest
 
         '先确立 PLC 串口所有者，再启动后台设备检查，避免旧 Modbus 检查抢占 ASCII 串口。
         StartPlcAutomaticTest()
-        If frmMDI IsNot Nothing AndAlso Not frmMDI.IsDisposed Then
-            frmMDI.StartExternalDeviceChecksAsync()
+        Dim owner As MDIForm = TryCast(MdiParent, MDIForm)
+        If owner IsNot Nothing AndAlso Not owner.IsDisposed Then
+            owner.StartExternalDeviceChecksAsync()
         End If
 
         System.Threading.ThreadPool.QueueUserWorkItem(Sub()
@@ -607,7 +609,8 @@ Public Class frmTest
                              Optional ByVal automaticFailed As Action(Of Exception) = Nothing,
                              Optional ByVal automaticChannels As IEnumerable(Of Integer) = Nothing,
                              Optional ByVal manualCyclePass As Boolean = False,
-                             Optional ByVal trayCodeSnapshot As String = Nothing)
+                             Optional ByVal trayCodeSnapshot As String = Nothing,
+                             Optional ByVal automaticRetestRound As Integer = 0)
         StarTest = 0
         Dim automaticFailure As Exception = Nothing
         Dim automaticResult As TestPassResult = Nothing
@@ -649,7 +652,7 @@ Public Class frmTest
             GoTo exit_sub
         End Try
         Dim runChannels As New List(Of Integer)()
-        If testType = 0 Then
+        If testType = 0 AndAlso automaticChannels Is Nothing Then
             If retestArray IsNot Nothing Then
                 For channelNo As Integer = 1 To Math.Min(MAX_CHANNEL, retestArray.Length)
                     If retestArray(channelNo - 1) = 1 Then runChannels.Add(channelNo)
@@ -696,7 +699,7 @@ Public Class frmTest
         Sleep(100)
 
         frmMDI.Refresh()
-        frmMDI.txtTesting.Text = ""
+        If automaticRetestRound = 0 Then frmMDI.txtTesting.Text = ""
         frmMDI.Refresh()
         '设定为测试状态
         SetStopRequested(False)
@@ -770,7 +773,16 @@ Public Class frmTest
             End If
             GoTo exit_sub
         End If
-        BeginTestProgress(runChannels.Count, If(testType = 0, "准备 NG 复测", "准备正式测试"))
+        BeginTestProgress(runChannels.Count, If(testType = 0, "准备 NG 复测", "准备正式测试"), automaticRetestRound)
+        Try
+            Using service As New OcvDataService()
+                service.VerifyResultSaveSchema()
+            End Using
+        Catch ex As Exception
+            automaticFailure = New InvalidOperationException("本地数据库保存检查失败：" & ex.Message, ex)
+            FailTestProgress(automaticFailure.Message)
+            GoTo exit_sub
+        End Try
         PublishTestProgress(TestProgressStage.Preparing, "正在检查测试设备，请稍候...", 5)
         '***********************************
         '检测中位机串口通讯
@@ -792,14 +804,14 @@ Public Class frmTest
             End If
         End If
 
-        frmMDI.txtTesting.Text = "测试中......"
+        If automaticRetestRound = 0 Then frmMDI.txtTesting.Text = "测试中......"
         Sleep(100)
         frmMDI.Refresh()
 
         '本次测试必须从当前计划重新生成通道选择，不能沿用上一次 Runner 的结果。
         lastTestSelection = Nothing
         currentTestChannels = runChannels.ToList()
-        MarkSelectedChannelsTesting()
+        MarkSelectedChannelsTesting(showStatus:=automaticRetestRound = 0)
         Dim ocvTestTaskId As Long? = Nothing
         Dim stageTestTime As DateTime? = Nothing
         Dim testTaskStatusFinalized As Boolean = False
@@ -819,22 +831,31 @@ Public Class frmTest
         End Try
         '************** 正式测试：中位机只负责通道计划和 START，仪表缓存完成后统一回填 *********************
         Try
-            PublishTestProgress(TestProgressStage.Testing, "正在执行通道测试，请勿操作...", 25)
+            Dim acquisitionMessage As String = If(automaticRetestRound > 0, "正在测量本轮 NG 通道，请勿操作...", "正在执行通道测试，请勿操作...")
+            Dim updateOnUi As Action(Of Action) = Sub(applyAction) ExecuteAutomaticOnUi(applyAction, True)
             Dim formalRunner As New FormalTestRunner(
                 New SerialMiddleMachineClient(Com_SCM),
                 New TestChannelPlanService(),
                 New TwoPassResultMapper(),
-                Sub(applyAction)
-                    If Me.InvokeRequired Then
-                        Me.Invoke(applyAction)
-                    Else
-                        applyAction()
-                    End If
-                End Sub)
+                updateOnUi)
+            Dim onAcquisitionStarted As Action =
+                Sub() updateOnUi(Sub()
+                                     If IsStopRequested() Then Return
+                                     testProgressState.StartAcquisition(acquisitionMessage)
+                                     ApplyTestProgressSnapshot(testProgressState.CreateSnapshot())
+                                 End Sub)
+            Dim onResultsReceived As Action(Of Integer) =
+                Sub(channelCount)
+                    If IsStopRequested() Then Return
+                    testProgressState.ReceiveResults(channelCount)
+                    ApplyTestProgressSnapshot(testProgressState.CreateSnapshot())
+                End Sub
             Dim measurementTask As System.Threading.Tasks.Task(Of TestChannelSelection) =
                 System.Threading.Tasks.Task.Run(Function() formalRunner.RunSparseMeasurement(deviceChannels,
                                                                                                cancellationRequested:=Function() IsStopRequested(),
-                                                                                               calibrationSnapshot:=runCalibrationSnapshot))
+                                                                                               calibrationSnapshot:=runCalibrationSnapshot,
+                                                                                               acquisitionStarted:=onAcquisitionStarted,
+                                                                                               resultsReceived:=onResultsReceived))
             While Not measurementTask.IsCompleted
                 Application.DoEvents()
                 System.Threading.Thread.Sleep(25)
@@ -842,7 +863,6 @@ Public Class frmTest
             lastTestSelection = measurementTask.GetAwaiter().GetResult()
             stageTestTime = DateTime.Now
             If IsStopRequested() Then Throw New OperationCanceledException("测试已由操作员停止。")
-            PublishTestProgress(TestProgressStage.CollectingResults, "测量完成，正在读取和整理结果...", 70)
         Catch ex As Exception
             If TypeOf ex Is OperationCanceledException OrElse IsStopRequested() Then
                 CancelTestProgress("测试已停止")
@@ -863,20 +883,13 @@ Public Class frmTest
         ''******************** 测试完成后的刷新、保存、上传和数据库处理 ***********************
         Try
             ''刷新界面
-            If testType = 0 Then
-                'FreshBat(1, 1, RecieveData, 0)
-                FreshBat(1, firstCellNumToTest, totalCellNumToTest, RecieveData, testType)
-            Else
-                'FreshBat(1, 1, RecieveData, 1)
-                FreshBat(1, firstCellNumToTest, totalCellNumToTest, RecieveData, testType)
-            End If
+            FreshBat(1, RecieveData, testType)
 
-            frmMDI.txtTesting.Text = "测试结束"
+            If automaticRetestRound = 0 Then frmMDI.txtTesting.Text = "测试结束"
             Sleep(100)
             frmMDI.Refresh()
             ' 记录日志
             LogRun(logFilePath, strTrayNo, "测试结束")
-            testProgressState.Advance(runChannels.Count, Nothing, "测量结果已完成，正在保存...")
             If automaticMode Then
                 PublishTestProgress(TestProgressStage.CollectingResults, "正在整理本轮测量结果...", 82)
             Else
@@ -1382,7 +1395,7 @@ exit_sub:
     Private lastTrayNo As String
 
 
-    Private Sub FreshBat(ByVal intFlag As Short, ByVal firstNumber As Short, ByVal intNumber As Short, ByRef recieveData As Object, ByVal freshType As Short)
+    Private Sub FreshBat(ByVal intFlag As Short, ByRef recieveData As Object, ByVal freshType As Short)
         ' 刷新电池显示的函数
         Dim bmp As Bitmap
         Dim obj_bat As Bat_struct
@@ -1435,9 +1448,6 @@ exit_sub:
                 isPoint = selectedStandardChannels.Contains(intRow * I + J + 1)
                 isReTestPoint = False
                 TempNum = intRow * I + J
-                If TempNum > (firstNumber + intNumber - 2) Or TempNum < (firstNumber - 1) Then
-                    isPoint = False
-                End If
                 '如果是NG复测而且判断该点是不是复测点
                 If (freshType = 0) Then
                     If retestArray(TempNum) > 0 And freshType = 0 Then
@@ -1489,6 +1499,7 @@ exit_sub:
                     index = index + 1
                 Else
                     ' 合格，设置电池格子的画笔和填充绿色
+                    If intFlag <> 0 AndAlso isPoint Then retestArray(TempNum) = 0
                     obj_pen = New Pen(Brushes.LightGreen, 1)
                     sbrush = New SolidBrush(Color.LightGreen)
                 End If
@@ -1563,22 +1574,15 @@ exit_sub:
     Private Sub btnStop_Click(ByVal sender As System.Object, ByVal e As System.EventArgs) Handles btnStop.Click
         If IsStopRequested() OrElse shutdownPrepared OrElse resetInProgress Then Return
         Dim cycleActive As Boolean = plcAutomaticCoordinator IsNot Nothing AndAlso plcAutomaticCoordinator.IsCycleOccupied
-        Dim manualNgRetestPending As Boolean = manualNgRetestCancellation IsNot Nothing
-        If Not isRuning AndAlso Not cycleActive AndAlso Not manualNgRetestPending Then Return
+        If Not isRuning AndAlso Not cycleActive Then Return
 
         ReportAutomaticEvent("收到停止测试请求，正在停止当前测试周期")
-        If manualNgRetestPending Then CancelPendingManualNgRetest()
         If isRuning Then
             SetStopRequested(True)
             UpdateTestModeVisuals()
             SetTestStatus("正在停止测试并复位设备...")
             Return
         End If
-        If manualNgRetestPending AndAlso Not cycleActive Then
-            SetTestStatus("正在取消等待针床压合...")
-            Return
-        End If
-
         '自动或手动周期都可能正在等待 PLC 请求，测量线程未运行时也需要通过协调器复位。
         If plcAutomaticCoordinator IsNot Nothing Then plcAutomaticCoordinator.RequestStopCurrentCycle()
         ClearIncompleteTestResults(Enumerable.Range(1, MAX_CHANNEL))
@@ -1622,12 +1626,11 @@ exit_sub:
         SetTestStatus("正在取消当前流程并等待设备退出...")
 
         Try
-            CancelPendingManualNgRetest()
             If isRuning Then SetStopRequested(True)
             If plcAutomaticCoordinator IsNot Nothing Then plcAutomaticCoordinator.RequestStopCurrentCycle()
 
             Dim workerDeadline As DateTime = DateTime.UtcNow.AddSeconds(30)
-            While isRuning OrElse automaticTestPassInProgress OrElse manualNgRetestCancellation IsNot Nothing
+            While isRuning OrElse automaticTestPassInProgress
                 If DateTime.UtcNow >= workerDeadline Then
                     resetFailureLatched = True
                     RefreshAlarmStatus()
@@ -1847,6 +1850,9 @@ exit_sub:
         If Not ValidateTrayCode(normalizedCode) Then Throw New InvalidOperationException("托盘码为空或长度不符合设置。")
         Dim channelsForPreparation As IEnumerable(Of Integer) = selectedChannels
         If channelsForPreparation Is Nothing Then channelsForPreparation = SelectedChannelNumbers
+        ClearNgPointContext()
+        Array.Clear(retestArray, 0, retestArray.Length)
+        haveNgPoint = False
         activeTrayPlan = Nothing
         activeTrayDebugMode = chk_Test.Checked
         pendingTraySkipNotice = String.Empty
@@ -2659,8 +2665,10 @@ exit_sub:
             plcAutomaticCoordinator = New PlcAutomaticTestCoordinator(plcAutomationClient, trayScannerClient, Me, CreatePlcRuntimeStatusReporter())
             plcAutomaticModeActive = True
             plcAutomaticCoordinator.Start()
+            StartupTiming.Mark("plc-automatic-started")
         Catch ex As Exception
             plcAutomaticModeActive = False
+            AppLog.Write("Startup", "PLC自动流程启动失败：" & ex.Message)
             ReportAutomaticStatus("PLC自动流程启动失败：" & ex.Message)
             ReportAutomaticEvent("自动流程启动失败：" & ex.Message)
             If plcAutomaticCoordinator IsNot Nothing Then
@@ -2861,7 +2869,7 @@ exit_sub:
     Public Function IsAutomaticModeEnabled() As Boolean Implements IAutomaticTestHost.IsAutomaticModeEnabled
         Dim enabled As Boolean = False
         ExecuteAutomaticOnUi(Sub()
-                                 enabled = Not shutdownPrepared AndAlso Not initializationApplyInProgress AndAlso chkAutoTest IsNot Nothing AndAlso
+                                 enabled = Not shutdownPrepared AndAlso Not initializationApplyInProgress AndAlso Not resetInProgress AndAlso chkAutoTest IsNot Nothing AndAlso
                                            chkAutoTest.Checked AndAlso plcAutomaticModeActive
                              End Sub, True)
         Return enabled
@@ -2878,7 +2886,7 @@ exit_sub:
     Public Function IsManualModeEnabled() As Boolean Implements IManualTestHost.IsManualModeEnabled
         Dim enabled As Boolean = False
         ExecuteAutomaticOnUi(Sub()
-                                 enabled = Not shutdownPrepared AndAlso Not initializationApplyInProgress AndAlso
+                                 enabled = Not shutdownPrepared AndAlso Not initializationApplyInProgress AndAlso Not resetInProgress AndAlso
                                            chkManualTest IsNot Nothing AndAlso chkManualTest.Checked AndAlso
                                            chkAutoTest IsNot Nothing AndAlso Not chkAutoTest.Checked AndAlso
                                            Not plcAutomaticModeActive
@@ -3016,6 +3024,31 @@ exit_sub:
                              End Sub)
     End Sub
 
+    Private Sub StartNgPointRetest(ByVal trayCodeValue As String,
+                                   ByVal channels As IReadOnlyList(Of Integer),
+                                   ByVal canStart As Func(Of Boolean),
+                                   ByVal completed As Action(Of TestPassResult),
+                                   ByVal failed As Action(Of Exception)) Implements IManualNgPointRetestHost.StartNgPointRetest
+        ExecuteAutomaticOnUi(Sub()
+                                 Try
+                                     If resetInProgress OrElse shutdownPrepared OrElse Not canStart() Then Return
+                                     If Not CanRetestNgPoints(trayCodeValue) OrElse Not ngPointChannels.SetEquals(channels) Then
+                                         Throw New InvalidOperationException("待复测通道与当前托盘记录不一致。")
+                                     End If
+                                     Array.Clear(retestArray, 0, retestArray.Length)
+                                     For Each channel As Integer In channels
+                                         retestArray(channel - 1) = 1
+                                     Next
+                                     haveNgPoint = False
+                                     automaticTestPassInProgress = True
+                                     StarTest(0, True, completed, failed, channels, True, trayCodeValue)
+                                 Catch ex As Exception
+                                     automaticTestPassInProgress = False
+                                     failed(ex)
+                                 End Try
+                             End Sub)
+    End Sub
+
     Public Sub RequestManualTrayCode(ByVal accepted As Action(Of String), ByVal cancelled As Action) Implements IAutomaticTestHost.RequestManualTrayCode
         ExecuteAutomaticOnUi(Sub()
                                  Using dialog As New Form()
@@ -3084,6 +3117,7 @@ exit_sub:
     End Sub
 
     Public Sub StartRetestPass(ByVal channels As IReadOnlyList(Of Integer),
+                               ByVal retestRound As Integer,
                                ByVal completed As Action(Of TestPassResult),
                                ByVal failed As Action(Of Exception)) Implements IAutomaticTestHost.StartRetestPass
         ExecuteAutomaticOnUi(Sub()
@@ -3097,7 +3131,7 @@ exit_sub:
                                      Next
                                      haveNgPoint = False
                                      automaticTestPassInProgress = True
-                                     StarTest(0, True, completed, failed)
+                                     StarTest(0, True, completed, failed, automaticRetestRound:=retestRound)
                                  Catch ex As Exception
                                      automaticTestPassInProgress = False
                                      If failed IsNot Nothing Then failed(ex)
@@ -3111,17 +3145,22 @@ exit_sub:
         Dim resultChannels As List(Of Integer) = If(cycle.IsManualCycle,
                                                      cycle.MeasurementChannels.ToList(),
                                                      activeTrayPlan.OccupiedChannels.ToList())
-        If resultChannels.Count = 0 OrElse Not resultChannels.SequenceEqual(activeTrayPlan.OccupiedChannels.OrderBy(Function(channel) channel)) Then
+        If cycle.IsNgPointRetest Then
+            If Not CanRetestNgPoints(cycle.TrayCode) OrElse Not ngPointChannels.SetEquals(resultChannels) Then
+                Throw New InvalidOperationException("NG点测试结果与当前托盘的待复测通道不一致。")
+            End If
+        ElseIf resultChannels.Count = 0 OrElse Not resultChannels.SequenceEqual(activeTrayPlan.OccupiedChannels.OrderBy(Function(channel) channel)) Then
             Throw New InvalidOperationException("最终结果通道与已准备的托盘通道不一致。")
         End If
+        Dim resultTestType As Integer = If(cycle.IsNgPointRetest, 0, 1)
         Dim previousTestChannels As List(Of Integer) = currentTestChannels
         Dim ocvTestTaskId As Long? = Nothing
         Try
             '自动流程的初测和复测只产生内存中的最终结果；此处统一创建并完成唯一的最终 OCV_DATA 任务。
             PublishTestProgress(TestProgressStage.Saving, "正在保存最终结果到 OCV_DATA...", 95)
             currentTestChannels = resultChannels
-            ocvTestTaskId = CreateOcvDataTestTask(1, cycle.TrayCode)
-            SaveOcvDataTestResults(ocvTestTaskId, 1, DateTime.Now, cycle.TrayCode)
+            ocvTestTaskId = CreateOcvDataTestTask(resultTestType, cycle.TrayCode)
+            SaveOcvDataTestResults(ocvTestTaskId, resultTestType, DateTime.Now, cycle.TrayCode)
             SaveTestDataLocalFile(RecieveData, cycle.TrayCode)
             CompleteOcvDataTestTaskStrict(ocvTestTaskId.Value, "Completed", Nothing)
             BusinessLogService.Write("操作", "成功", "测试结果保存完成", cycle.TrayCode, "自动测试最终结果已保存到 OCV_DATA 和本地文件。", String.Format("OCV_DATA任务号={0}；通道数={1}；复测轮数={2}", ocvTestTaskId.Value, resultChannels.Count, cycle.CurrentRetestRound), "测试结果保存")
@@ -3133,6 +3172,10 @@ exit_sub:
             currentTestChannels = previousTestChannels
         End Try
 
+        ngPointTrayCode = cycle.TrayCode
+        ngPointStage = currentOCVNum
+        ngPointChannels.Clear()
+        ngPointChannels.UnionWith(cycle.CurrentNgChannels)
         If Not cycle.IsManualCycle Then lastPublishedAutomaticTrayCode = cycle.TrayCode
         If Not activeTrayDebugMode AndAlso FrmMesTask.chkResultDataUploadAssembly.Checked Then
             Try
@@ -3295,7 +3338,6 @@ exit_sub:
     Public Sub PrepareForShutdown()
         If shutdownPrepared Then Return
         shutdownPrepared = True
-        CancelPendingManualNgRetest()
         Threading.Interlocked.Increment(plcRuntimeStatusGeneration)
         _isLoaded = False
 
@@ -3330,7 +3372,6 @@ exit_sub:
     Public Sub PrepareForApplicationExitUi()
         If shutdownPrepared Then Return
         shutdownPrepared = True
-        CancelPendingManualNgRetest()
         Threading.Interlocked.Increment(plcRuntimeStatusGeneration)
         _isLoaded = False
 
@@ -3351,7 +3392,6 @@ exit_sub:
 
     Public Function ShutdownForApplicationExit() As List(Of String)
         Dim failures As New List(Of String)()
-        CancelPendingManualNgRetest()
 
         RunApplicationExitDeviceStep(failures,
                                      "关闭温度模块",
@@ -3710,122 +3750,45 @@ exit_sub:
         avalibleCount = Val(txtLastNum.Text)
     End Sub
 
-    Private Async Sub btnNGTest_Click(sender As Object, e As EventArgs) Handles btnNGTest.Click
-        Dim plcCycleOccupied As Boolean = plcAutomaticCoordinator IsNot Nothing AndAlso plcAutomaticCoordinator.IsCycleOccupied
-        If resetInProgress OrElse chkAutoTest.Checked OrElse plcAutomaticModeActive OrElse isRuning OrElse
-           automaticTestPassInProgress OrElse plcCycleOccupied Then
-            MessageBox.Show("自动流程或正式测试进行中，不能手动启动 NG 复测。", "提示", MessageBoxButtons.OK)
-            Return
-        End If
-        If alarmStatus Then
-            MessageBox.Show("目前处于报警状态，请先复位报警！", "提示", MessageBoxButtons.OK)
-            Exit Sub
-        End If
+    Private Function CanRetestNgPoints(ByVal trayCodeValue As String) As Boolean
+        Return activeTrayPlan IsNot Nothing AndAlso ngPointChannels.Count > 0 AndAlso
+               ngPointStage = currentOCVNum AndAlso
+               String.Equals(ngPointTrayCode, trayCodeValue, StringComparison.Ordinal) AndAlso
+               String.Equals(ngPointTrayCode, txtTray.Text.Trim(), StringComparison.Ordinal) AndAlso
+               ngPointChannels.All(Function(channel) activeTrayPlan.BatteryCodes.ContainsKey(channel))
+    End Function
 
+    Private Sub btnNGTest_Click(sender As Object, e As EventArgs) Handles btnNGTest.Click
+        If shutdownPrepared OrElse resetInProgress OrElse initializationApplyInProgress OrElse
+           Not chkManualTest.Checked OrElse plcAutomaticModeActive OrElse isRuning OrElse
+           automaticTestPassInProgress Then Return
         If Not AuthorizationService.RequireAuthenticatedUser(Me) Then Return
-        If Not ValidateTrayCode(txtTray.Text) Then
-            MessageBox.Show("请先确认有效托盘码，再进行 NG 复测。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning)
-            Return
-        End If
 
-        Dim ngChannels As Integer() = If(retestArray Is Nothing,
-                                         New Integer() {},
-                                         Enumerable.Range(1, Math.Min(MAX_CHANNEL, retestArray.Length)).
-                                             Where(Function(channelNo) retestArray(channelNo - 1) = 1).
-                                             ToArray())
-        If ngChannels.Length = 0 Then
-            MessageBox.Show("当前没有可复测的 NG 通道。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information)
-            Return
-        End If
-
-        If CalibrationService.IsCalibrationAcquisitionInProgress OrElse CalibrationService.IsBarcodeRetestInProgress Then
-            MessageBox.Show("通道校准或扫码复测正在采集，当前不能启动 NG 复测。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information)
-            Return
-        End If
-        If currentOCVNum < 1 OrElse currentOCVNum > 3 Then
-            MessageBox.Show("未选择有效的 OCV 测试阶段。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+        Dim currentTrayCode As String = txtTray.Text.Trim()
+        If Not ValidateTrayCode(currentTrayCode) OrElse Not CanRetestNgPoints(currentTrayCode) Then
+            MessageBox.Show("当前托盘没有可复测的 NG 通道。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information)
             Return
         End If
 
         Try
-            If CalibrationService.HasCurrentSnapshot Then
-                calibrationLoadError = String.Empty
-            Else
-                CalibrationService.SharedInstance.LoadSnapshot()
-                calibrationLoadError = String.Empty
+            If CalibrationService.IsCalibrationAcquisitionInProgress OrElse CalibrationService.IsBarcodeRetestInProgress Then
+                Throw New InvalidOperationException("通道校准或扫码复测正在采集。")
             End If
-            EnsureManualTestReady()
+            If Not CalibrationService.HasCurrentSnapshot Then CalibrationService.SharedInstance.LoadSnapshot()
+            calibrationLoadError = String.Empty
+            If plcAutomaticCoordinator Is Nothing Then Throw New InvalidOperationException("PLC 手动测试未连接。")
+            If Not plcAutomaticCoordinator.RequestNgPointRetest(currentTrayCode, ngPointChannels.ToArray()) Then
+                Throw New InvalidOperationException("PLC 正在处理测试或分选请求，请等待当前流程完成。")
+            End If
+            UpdateTestModeVisuals()
         Catch ex As Exception
-            MessageBox.Show("NG 复测准备失败，未发送 PLC R160=1：" & ex.Message,
-                            "提示",
-                            MessageBoxButtons.OK,
-                            MessageBoxIcon.Warning)
-            Return
-        End Try
-
-        Dim plcClient As IPlcAutomationClient = plcAutomationClient
-        If plcClient Is Nothing OrElse Not plcClient.IsOpen Then
-            MessageBox.Show("PLC 串口未连接，未发送 R160=1，NG 复测未启动。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning)
-            Return
-        End If
-
-        Dim pressCancellation As New System.Threading.CancellationTokenSource()
-        manualNgRetestCancellation = pressCancellation
-        automaticTestPassInProgress = True
-        UpdateTestModeVisuals()
-        Try
-            plcClient.WriteR160()
-            ReportAutomaticEvent("主页面NG点测试已发送PLC R160=1，等待针床压合信号R151=1。")
-            SetTestStatus("已发送 PLC R160=1，等待针床压合到位...")
-
-            Dim fixturePressed As Boolean = Await System.Threading.Tasks.Task.Run(
-                Function()
-                    Dim deadline As DateTime = DateTime.UtcNow.AddMilliseconds(ManualNgFixturePressTimeoutMs)
-                    Do
-                        pressCancellation.Token.ThrowIfCancellationRequested()
-                        If Not plcClient.IsOpen Then Throw New InvalidOperationException("PLC串口已断开。")
-                        If plcClient.ReadR151() Then Return True
-
-                        Dim remainingMs As Double = (deadline - DateTime.UtcNow).TotalMilliseconds
-                        If remainingMs <= 0 Then Return False
-                        pressCancellation.Token.WaitHandle.WaitOne(CInt(Math.Min(250.0R, remainingMs)))
-                    Loop
-                    Return False
-                End Function,
-                pressCancellation.Token)
-
-            If Not fixturePressed Then
-                Throw New TimeoutException(String.Format("{0}秒内未收到PLC针床压合信号R151=1。", ManualNgFixturePressTimeoutMs \ 1000))
-            End If
-            If resetInProgress OrElse shutdownPrepared Then Return
-
-            ReportAutomaticEvent("PLC针床压合信号R151=1已确认，开始主页面NG点复测。")
-            haveNgPoint = False
-            automaticTestPassInProgress = False
-            Call StarTest(0)
-        Catch ex As OperationCanceledException
-            If Not resetInProgress AndAlso Not shutdownPrepared Then
-                ReportAutomaticEvent("主页面NG点测试已取消，保留待复测NG点。")
-                SetTestStatus("NG复测已取消，待复测NG点保留")
-            End If
-        Catch ex As Exception
-            ReportAutomaticEvent("主页面NG点测试未启动：" & ex.Message)
-            MessageBox.Show("针床压合未确认，NG 复测未启动：" & ex.Message,
-                            "提示",
-                            MessageBoxButtons.OK,
-                            MessageBoxIcon.Warning)
-        Finally
-            If Object.ReferenceEquals(manualNgRetestCancellation, pressCancellation) Then
-                manualNgRetestCancellation = Nothing
-            End If
-            pressCancellation.Dispose()
-            automaticTestPassInProgress = False
-            If Not shutdownPrepared AndAlso Not IsDisposed Then UpdateTestModeVisuals()
+            MessageBox.Show("NG 点测试未启动：" & ex.Message, "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning)
         End Try
     End Sub
 
     Private Sub txtTray_TextChanged(sender As Object, e As EventArgs) Handles txtTray.TextChanged
         trayCodeSet = txtTray.Text
+        If Not String.Equals(ngPointTrayCode, txtTray.Text.Trim(), StringComparison.Ordinal) Then ClearNgPointContext()
     End Sub
 
     Private Sub txtFirstNum_KeyDown(ByVal sender As Object, ByVal e As System.Windows.Forms.KeyEventArgs)
@@ -3960,7 +3923,7 @@ exit_sub:
         Return statistics
     End Function
 
-    Private Sub MarkSelectedChannelsTesting()
+    Private Sub MarkSelectedChannelsTesting(Optional showStatus As Boolean = True)
         testingChannelNumbers.Clear()
         If currentTestChannels Is Nothing Then Return
 
@@ -3970,7 +3933,7 @@ exit_sub:
         Next
 
         RefreshChannelOverview()
-        SetTestStatus(String.Format("正在测试 {0} 个通道...", testingChannelNumbers.Count))
+        If showStatus Then SetTestStatus(String.Format("正在测试 {0} 个通道...", testingChannelNumbers.Count))
         Application.DoEvents()
     End Sub
 
@@ -3990,7 +3953,7 @@ exit_sub:
             End If
         End If
 
-        If isRuning OrElse automaticTestPassInProgress OrElse manualNgRetestCancellation IsNot Nothing OrElse
+        If isRuning OrElse automaticTestPassInProgress OrElse
            (plcAutomaticCoordinator IsNot Nothing AndAlso plcAutomaticCoordinator.IsCycleOccupied) Then
             SetTestMode(plcAutomaticModeActive)
             SetTestStatus("测试周期进行中，不能切换模式")
@@ -4051,8 +4014,7 @@ exit_sub:
         UiTheme.ApplyToggleStateStyle(chkAutoTest, chkAutoTest.Checked)
         UiTheme.ApplyToggleStateStyle(chkManualTest, chkManualTest.Checked)
         Dim cycleOccupied As Boolean = plcAutomaticCoordinator IsNot Nothing AndAlso plcAutomaticCoordinator.IsCycleOccupied
-        Dim cycleBusy As Boolean = isRuning OrElse automaticTestPassInProgress OrElse
-                                   manualNgRetestCancellation IsNot Nothing OrElse cycleOccupied OrElse resetInProgress
+        Dim cycleBusy As Boolean = isRuning OrElse automaticTestPassInProgress OrElse cycleOccupied OrElse resetInProgress
         If btnStop IsNot Nothing Then
             btnStop.Enabled = cycleBusy AndAlso Not IsStopRequested() AndAlso Not shutdownPrepared AndAlso Not resetInProgress
         End If
@@ -4061,7 +4023,7 @@ exit_sub:
             chk_Test.Enabled = Not cycleBusy AndAlso Not initializationApplyInProgress
         End If
         If CmdStart IsNot Nothing Then CmdStart.Enabled = chkManualTest.Checked AndAlso Not cycleBusy AndAlso Not alarmStatus AndAlso Not initializationApplyInProgress AndAlso CalibrationService.HasCurrentSnapshot
-        If btnNGTest IsNot Nothing Then btnNGTest.Enabled = Not cycleBusy AndAlso Not alarmStatus AndAlso Not resetInProgress
+        If btnNGTest IsNot Nothing Then btnNGTest.Enabled = chkManualTest.Checked AndAlso Not cycleBusy AndAlso Not alarmStatus AndAlso Not initializationApplyInProgress
         If btnGetBarcode IsNot Nothing Then btnGetBarcode.Enabled = chkManualTest.Checked AndAlso Not cycleBusy AndAlso Not initializationApplyInProgress
         If txtTray IsNot Nothing Then txtTray.ReadOnly = chkAutoTest.Checked OrElse cycleBusy
         SetSelectionControlsEnabled(Not cycleBusy)
@@ -4107,6 +4069,7 @@ exit_sub:
     End Sub
 
     Private Sub UpdateCurrentOcvSelection()
+        Dim previousStage As Integer = currentOCVNum
         If Rbtn1.Checked Then
             currentOCVNum = 1
         ElseIf Rbtn2.Checked Then
@@ -4114,6 +4077,7 @@ exit_sub:
         ElseIf Rbtn3.Checked Then
             currentOCVNum = 3
         End If
+        If currentOCVNum <> previousStage Then ClearNgPointContext()
     End Sub
 
 
@@ -4123,8 +4087,12 @@ exit_sub:
         Panel1.AutoScrollPosition = New Point(0, 0)
     End Sub
 
-    Private Sub BeginTestProgress(totalCount As Integer, message As String)
-        testProgressState.Begin(totalCount, message)
+    Private Sub BeginTestProgress(totalCount As Integer, message As String, Optional automaticRetestRound As Integer = 0)
+        If automaticRetestRound > 0 Then
+            testProgressState.BeginAutomaticRetest(totalCount, automaticRetestRound, message)
+        Else
+            testProgressState.Begin(totalCount, message)
+        End If
         TimerTestProgress.Start()
         If testProgressDialog Is Nothing OrElse testProgressDialog.IsDisposed Then
             testProgressDialog = New frmTestProgress()
@@ -4184,6 +4152,7 @@ exit_sub:
             Next
         End If
         activeTrayPlan = Nothing
+        ClearNgPointContext()
         If txtTray IsNot Nothing Then txtTray.Clear()
         Array.Clear(retestArray, 0, retestArray.Length)
         testingChannelNumbers.Clear()
@@ -4211,7 +4180,9 @@ exit_sub:
             testProgressDialog.ApplySnapshot(snapshot)
         End If
         Dim statusText As String
-        If snapshot.Stage = TestProgressStage.Idle Then
+        If snapshot.RetestTitle.Length > 0 Then
+            statusText = String.Format("{0} · 通道 {1}/{2}", snapshot.RetestTitle, snapshot.CompletedCount, snapshot.TotalCount)
+        ElseIf snapshot.Stage = TestProgressStage.Idle Then
             statusText = "等待测试"
         ElseIf snapshot.Stage = TestProgressStage.Completed Then
             statusText = "测试完成"
@@ -4221,6 +4192,9 @@ exit_sub:
             statusText = snapshot.Message
         Else
             statusText = "测试中"
+        End If
+        If frmMDI IsNot Nothing AndAlso Not frmMDI.IsDisposed AndAlso frmMDI.bottomStatusControl IsNot Nothing Then
+            frmMDI.bottomStatusControl.SetRetestStatus(If(snapshot.RetestTitle.Length > 0, statusText, String.Empty))
         End If
         SetTestStatus(statusText)
     End Sub

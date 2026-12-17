@@ -14,7 +14,7 @@ Public Interface IAutomaticTestHost
     Sub PrepareAutomaticTray(ByVal trayCode As String)
     Sub RequestManualTrayCode(ByVal accepted As Action(Of String), ByVal cancelled As Action)
     Sub StartInitialPass(ByVal completed As Action(Of TestPassResult), ByVal failed As Action(Of Exception))
-    Sub StartRetestPass(ByVal channels As IReadOnlyList(Of Integer), ByVal completed As Action(Of TestPassResult), ByVal failed As Action(Of Exception))
+    Sub StartRetestPass(ByVal channels As IReadOnlyList(Of Integer), ByVal retestRound As Integer, ByVal completed As Action(Of TestPassResult), ByVal failed As Action(Of Exception))
     Function PublishFinalCycle(ByVal cycle As AutomaticTestCycle) As Boolean
     Sub ReportAutomaticStatus(ByVal message As String)
     Sub ReportAutomaticEvent(ByVal message As String)
@@ -29,6 +29,14 @@ Public Interface IManualTestHost
                                ByVal canStart As Func(Of Boolean),
                                ByVal completed As Action(Of TestPassResult),
                                ByVal failed As Action(Of Exception))
+End Interface
+
+Public Interface IManualNgPointRetestHost
+    Sub StartNgPointRetest(ByVal trayCode As String,
+                          ByVal channels As IReadOnlyList(Of Integer),
+                          ByVal canStart As Func(Of Boolean),
+                          ByVal completed As Action(Of TestPassResult),
+                          ByVal failed As Action(Of Exception))
 End Interface
 
 Public Interface IPreparedTrayChannelsProvider
@@ -60,8 +68,10 @@ Public Class PlcAutomaticTestCoordinator
     Private manualCycleRequestInProgress As Boolean
     'OCV0 can keep one completed-result handoff pending while the next tray cycle proceeds.
     Private pendingNgSelection As PendingNgSelection
-    'Accept a high input once. PLC low re-arms the next request; the first
-    'observed value may already be high, so no prior low sample is required.
+    Private completedTrayWithoutSorting As String = String.Empty
+    Private waitingForIdleInputs As Boolean = True
+    Private idleInputWaitMessage As String = String.Empty
+    'Accept each asserted request once until the PLC clears it.
     Private r150RequestConsumed As Boolean
     Private r151RequestConsumed As Boolean
     Private r152RequestConsumed As Boolean
@@ -69,7 +79,6 @@ Public Class PlcAutomaticTestCoordinator
     Private testRequestPending As Boolean
     Private sortingRequestPending As Boolean
     Private sortingRequestTestStateAtCapture As PlcR152TestState = PlcR152TestState.NoTestStarted
-    Private sortingRequestRequiresNgSortingAtCapture As Boolean
     Private trayPreparationInProgress As Boolean
     Private manualTrayCodePending As Boolean
     Private manualTrayCodeGeneration As Integer
@@ -194,6 +203,18 @@ Public Class PlcAutomaticTestCoordinator
 
     Public Function RequestManualCycle(ByVal trayCode As String,
                                        ByVal selectedChannels As IEnumerable(Of Integer)) As Boolean
+        Return RequestManualCycleCore(trayCode, selectedChannels, False)
+    End Function
+
+    Public Function RequestNgPointRetest(ByVal trayCode As String,
+                                         ByVal channels As IEnumerable(Of Integer)) As Boolean
+        If Not TypeOf host Is IManualNgPointRetestHost Then Throw New InvalidOperationException("当前测试宿主不支持NG点测试。")
+        Return RequestManualCycleCore(trayCode, channels, True)
+    End Function
+
+    Private Function RequestManualCycleCore(ByVal trayCode As String,
+                                            ByVal selectedChannels As IEnumerable(Of Integer),
+                                            ByVal isNgPointRetest As Boolean) As Boolean
         Dim manualHost As IManualTestHost = TryCast(host, IManualTestHost)
         If manualHost Is Nothing Then Throw New InvalidOperationException("当前测试宿主不支持手动 PLC 测试周期。")
         If Not manualPolling OrElse Not manualHost.IsManualModeEnabled() Then
@@ -216,20 +237,24 @@ Public Class PlcAutomaticTestCoordinator
         Dim requestedChannelSnapshot As IReadOnlyList(Of Integer) = Array.AsReadOnly(requestedChannels.OrderBy(Function(channel) channel).ToArray())
 
         Dim manualGeneration As Integer
+        Dim previousNgSelection As PendingNgSelection
         SyncLock stateLock
             If stopped Then Throw New ObjectDisposedException(NameOf(PlcAutomaticTestCoordinator))
             If manualCycleRequestInProgress OrElse IsCycleOccupiedLocked() OrElse currentState <> PlcAutomaticTestState.Idle Then Return False
+            If isNgPointRetest AndAlso pendingNgSelection IsNot Nothing AndAlso
+               Not String.Equals(pendingNgSelection.TrayCode, normalizedTrayCode, StringComparison.Ordinal) Then Return False
             manualCycleRequestInProgress = True
             manualGeneration = requestGeneration
+            previousNgSelection = pendingNgSelection
         End SyncLock
 
         Try
             manualHost.EnsureManualTestReady()
             host.SetTrayCode(normalizedTrayCode)
-            manualHost.PrepareManualTray(normalizedTrayCode, requestedChannelSnapshot)
+            If Not isNgPointRetest Then manualHost.PrepareManualTray(normalizedTrayCode, requestedChannelSnapshot)
             Dim preparedChannelProvider As IPreparedTrayChannelsProvider = TryCast(host, IPreparedTrayChannelsProvider)
             Dim preparedChannels As IReadOnlyList(Of Integer)
-            If preparedChannelProvider Is Nothing Then
+            If isNgPointRetest OrElse preparedChannelProvider Is Nothing Then
                 preparedChannels = requestedChannelSnapshot
             Else
                 preparedChannels = preparedChannelProvider.GetPreparedTrayMeasurementChannels()
@@ -245,12 +270,15 @@ Public Class PlcAutomaticTestCoordinator
                 preparedChannels.Distinct().OrderBy(Function(channel) channel).ToArray())
 
             SyncLock stateLock
-                If stopped OrElse requestGeneration <> manualGeneration Then
+                If stopped OrElse requestGeneration <> manualGeneration OrElse
+                   (isNgPointRetest AndAlso (sortingRequestPending OrElse currentState <> PlcAutomaticTestState.Idle OrElse
+                                            Not Object.ReferenceEquals(previousNgSelection, pendingNgSelection))) Then
                     manualCycleRequestInProgress = False
                     Return False
                 End If
                 cycle.TrayCode = normalizedTrayCode
                 cycle.IsManualCycle = True
+                cycle.IsNgPointRetest = isNgPointRetest
                 cycle.MeasurementChannels = channelSnapshot
                 trayConfirmationPending = True
                 trayPreparationRecoveryCode = String.Empty
@@ -282,6 +310,10 @@ Public Class PlcAutomaticTestCoordinator
         If Interlocked.Exchange(pollBusy, 1) = 1 Then Return
         Try
             If stopped Then Return
+            Dim pollGeneration As Integer
+            SyncLock stateLock
+                pollGeneration = requestGeneration
+            End SyncLock
             Dim smokeReadSucceeded As Boolean = PollSmokeInputIfDue()
             If stopped Then Return
             Dim automaticModeEnabled As Boolean = host.IsAutomaticModeEnabled()
@@ -290,10 +322,6 @@ Public Class PlcAutomaticTestCoordinator
             If Not automaticModeEnabled AndAlso Not manualModeEnabled Then Return
             If Volatile.Read(pauseAtBoundaryState) = 2 Then Return
             If Volatile.Read(pauseAtBoundaryState) = 1 AndAlso IsAtSafeCycleBoundary() Then Return
-            Dim pollGeneration As Integer
-            SyncLock stateLock
-                pollGeneration = requestGeneration
-            End SyncLock
             Dim r150ReadSucceeded As Boolean
             Dim r151ReadSucceeded As Boolean
             Dim r152ReadSucceeded As Boolean
@@ -312,17 +340,19 @@ Public Class PlcAutomaticTestCoordinator
                 (Not automaticModeEnabled OrElse r150ReadSucceeded) AndAlso
                 (Not pollR151 OrElse r151ReadSucceeded)
             ReportConnectionStatus(If(allReadsSucceeded, "通信正常", "响应异常"))
+            If automaticModeEnabled AndAlso Not ObserveAutomaticInputBaseline(
+                pollGeneration, r150ReadSucceeded AndAlso Not r150High,
+                r151ReadSucceeded AndAlso Not r151High, r152ReadSucceeded AndAlso Not r152High) Then Return
             Dim r150Accepted As Boolean
             Dim r151Accepted As Boolean
             Dim r152Accepted As Boolean
+            Dim r152Ignored As Boolean
             Dim trayPreparationRecoveryReleased As Boolean
 
             Dim pollRequestsAccepted As Boolean
             SyncLock stateLock
-                pollRequestsAccepted = (pollGeneration = requestGeneration)
+                pollRequestsAccepted = Not stopped AndAlso pollGeneration = requestGeneration
                 If pollRequestsAccepted Then
-                    Dim canAcceptR151 As Boolean = automaticModeEnabled OrElse
-                        (manualModeEnabled AndAlso cycle.IsManualCycle AndAlso cycle.TrayConfirmed)
                     If r150ReadSucceeded AndAlso Not r150High Then
                         r150RequestConsumed = False
                         If currentState = PlcAutomaticTestState.WaitingTrayPreparationRecovery Then
@@ -341,28 +371,38 @@ Public Class PlcAutomaticTestCoordinator
                         trayRequestPending = True
                         r150Accepted = True
                     End If
+                    If r152ReadSucceeded AndAlso r152High AndAlso Not r152RequestConsumed Then
+                        r152RequestConsumed = True
+                        If Not sortingRequestPending Then
+                            Dim requestState = CaptureR152TestStateLocked()
+                            If requestState = PlcR152TestState.NoTestStarted AndAlso
+                               (Not cycle.TrayConfirmed OrElse currentState = PlcAutomaticTestState.Fault) Then
+                                r152Ignored = True
+                            Else
+                                sortingRequestPending = True
+                                sortingRequestTestStateAtCapture = requestState
+                                sortingRequestWaitingReported = False
+                                If Not cycle.TestStarted AndAlso Not cycle.IsNgPointRetest Then testRequestPending = False
+                                r152Accepted = True
+                            End If
+                        End If
+                    End If
                     If r151ReadSucceeded AndAlso r151High AndAlso Not r151RequestConsumed Then
                         r151RequestConsumed = True
-                        If canAcceptR151 Then
+                        If cycle.TrayConfirmed AndAlso (Not sortingRequestPending OrElse cycle.IsNgPointRetest) Then
                             testRequestPending = True
                             r151Accepted = True
                         End If
                     End If
-                    If r152ReadSucceeded AndAlso r152High AndAlso Not r152RequestConsumed Then
-                        r152RequestConsumed = True
-                        sortingRequestPending = True
-                        sortingRequestTestStateAtCapture = CaptureR152TestStateLocked()
-                        sortingRequestRequiresNgSortingAtCapture = pendingNgSelection IsNot Nothing OrElse cycle.RequiresNgSorting
-                        sortingRequestWaitingReported = False
-                        r152Accepted = True
-                    End If
                 End If
             End SyncLock
+            If Not pollRequestsAccepted Then Return
 
             If pollRequestsAccepted Then
                 If r150Accepted Then ReportAutomaticEventSafely("检测到R150=1，托盘扫码请求已记录")
                 If r151Accepted Then ReportAutomaticEventSafely("检测到R151=1，测试请求已记录")
                 If r152Accepted Then ReportAutomaticEventSafely("检测到R152=1，NG分选请求已记录")
+                If r152Ignored Then ReportAutomaticEventSafely("忽略R152：没有已确认的托盘或流程异常，未发送R162")
             End If
             If trayPreparationRecoveryReleased Then
                 ReportAutomaticEventSafely("检测到R150=0，已释放准备失败的托盘；等待新的R150请求")
@@ -377,6 +417,35 @@ Public Class PlcAutomaticTestCoordinator
             TryCompleteBoundaryPause()
         End Try
     End Sub
+
+    Private Function ObserveAutomaticInputBaseline(generation As Integer, r150Low As Boolean,
+                                                   r151Low As Boolean, r152Low As Boolean) As Boolean
+        Dim message As String
+        SyncLock stateLock
+            If stopped OrElse generation <> requestGeneration Then Return False
+            If Not waitingForIdleInputs Then Return True
+            If r150Low AndAlso r151Low AndAlso r152Low Then
+                waitingForIdleInputs = False
+                idleInputWaitMessage = String.Empty
+                r150RequestConsumed = False
+                r151RequestConsumed = False
+                r152RequestConsumed = False
+                message = "PLC旧请求已归零，等待新的R150扫码请求"
+            Else
+                Dim pending As New List(Of String)()
+                If Not r150Low Then pending.Add("R150")
+                If Not r151Low Then pending.Add("R151")
+                If Not r152Low Then pending.Add("R152")
+                message = "等待PLC旧请求归零：" & String.Join("、", pending)
+                If message = idleInputWaitMessage Then Return False
+                idleInputWaitMessage = message
+            End If
+        End SyncLock
+        host.ReportAutomaticStatus(message)
+        ReportAutomaticEventSafely(message)
+        'The baseline poll only arms inputs; requests are accepted on later polls.
+        Return False
+    End Function
 
     Private Function PollSmokeInputIfDue() As Boolean
         Dim nowUtc As DateTime = DateTime.UtcNow
@@ -406,7 +475,10 @@ Public Class PlcAutomaticTestCoordinator
     End Function
 
     Private Function CaptureR152TestStateLocked() As PlcR152TestState
-        If pendingNgSelection IsNot Nothing Then Return PlcR152TestState.TestCompleted
+        If cycle.IsNgPointRetest Then
+            Return If(currentState = PlcAutomaticTestState.Fault, PlcR152TestState.TestFaulted, PlcR152TestState.TestInProgress)
+        End If
+        If pendingNgSelection IsNot Nothing OrElse completedTrayWithoutSorting.Length > 0 Then Return PlcR152TestState.TestCompleted
         If Not cycle.TestStarted Then Return PlcR152TestState.NoTestStarted
         If currentState = PlcAutomaticTestState.Fault Then Return PlcR152TestState.TestFaulted
         If cycle.FinalResultPublished AndAlso cycle.R161Written Then Return PlcR152TestState.TestCompleted
@@ -425,8 +497,8 @@ Public Class PlcAutomaticTestCoordinator
 
     Private Sub ProcessPendingRequests(ByVal pollGeneration As Integer)
         Dim retryTestCompletion As Boolean
-        Dim acknowledgeEarlySortingRequest As Boolean
         SyncLock stateLock
+            If stopped OrElse pollGeneration <> requestGeneration Then Return
             If sortingRequestPending AndAlso
                sortingRequestTestStateAtCapture = PlcR152TestState.TestInProgress AndAlso
                currentState = PlcAutomaticTestState.Fault Then
@@ -434,12 +506,8 @@ Public Class PlcAutomaticTestCoordinator
                 sortingRequestWaitingReported = False
             End If
             retryTestCompletion = cycle.FinalResultPublished AndAlso Not cycle.R161Written
-            acknowledgeEarlySortingRequest = sortingRequestPending AndAlso
-                                             sortingRequestTestStateAtCapture = PlcR152TestState.NoTestStarted AndAlso
-                                             pendingNgSelection Is Nothing
         End SyncLock
 
-        If acknowledgeEarlySortingRequest Then SendEarlySortingCompletionSignal()
         'Release the completed tray before consuming a queued R150/R151 request.
         If retryTestCompletion Then SendTestCompletionSignal()
 
@@ -518,13 +586,21 @@ Public Class PlcAutomaticTestCoordinator
         Dim startTest As Boolean
         Dim waitForTrayConfirmation As Boolean
         Dim manualCycle As Boolean
+        Dim ngPointFixtureTimedOut As Boolean
         SyncLock stateLock
-            startTest = testRequestPending AndAlso Not cycle.TestStarted AndAlso cycle.TrayConfirmed
+            ngPointFixtureTimedOut = cycle.IsNgPointRetest AndAlso currentState = PlcAutomaticTestState.WaitingFixturePressed AndAlso
+                                     Not testRequestPending AndAlso DateTime.UtcNow >= cycle.NgPointFixtureDeadlineUtc
+            startTest = testRequestPending AndAlso Not cycle.TestStarted AndAlso cycle.TrayConfirmed AndAlso
+                        currentState <> PlcAutomaticTestState.Fault AndAlso (Not sortingRequestPending OrElse cycle.IsNgPointRetest)
             manualCycle = cycle.IsManualCycle
             waitForTrayConfirmation = testRequestPending AndAlso Not cycle.TrayConfirmed AndAlso
                                       Not testTrayConfirmationWaitingReported
             If waitForTrayConfirmation Then testTrayConfirmationWaitingReported = True
         End SyncLock
+        If ngPointFixtureTimedOut Then
+            EnterFault(New TimeoutException("30秒内未收到NG点测试的PLC针床到位信号 R151=1。"))
+            Return
+        End If
         If waitForTrayConfirmation Then
             ReportAutomaticEventSafely("R151测试请求已暂存，等待托盘码准备完成并发送R160=1")
         End If
@@ -547,7 +623,9 @@ Public Class PlcAutomaticTestCoordinator
 
             If prerequisitesReady Then
                 SyncLock stateLock
-                    If testRequestPending AndAlso Not cycle.TestStarted AndAlso cycle.TrayConfirmed Then
+                    If Not stopped AndAlso pollGeneration = requestGeneration AndAlso
+                       testRequestPending AndAlso Not cycle.TestStarted AndAlso cycle.TrayConfirmed AndAlso
+                       (Not sortingRequestPending OrElse cycle.IsNgPointRetest) Then
                         testRequestPending = False
                         testPrerequisiteWaitingReported = False
                         testTrayConfirmationWaitingReported = False
@@ -578,13 +656,11 @@ Public Class PlcAutomaticTestCoordinator
         Dim reportSortingWait As Boolean
         Dim sortingWaitMessage As String = String.Empty
         SyncLock stateLock
-            startSorting = sortingRequestPending AndAlso
-                           sortingRequestTestStateAtCapture <> PlcR152TestState.NoTestStarted AndAlso
+            startSorting = sortingRequestPending AndAlso Not cycle.IsNgPointRetest AndAlso
                            sortingRequestTestStateAtCapture <> PlcR152TestState.TestFaulted AndAlso
-                           ((pendingNgSelection IsNot Nothing) OrElse
-                            (cycle.TestStarted AndAlso cycle.FinalResultPublished AndAlso cycle.R161Written) OrElse
-                            (sortingRequestTestStateAtCapture = PlcR152TestState.TestCompleted AndAlso
-                             Not sortingRequestRequiresNgSortingAtCapture))
+                           (pendingNgSelection IsNot Nothing OrElse completedTrayWithoutSorting.Length > 0 OrElse
+                            (sortingRequestTestStateAtCapture = PlcR152TestState.NoTestStarted AndAlso
+                             cycle.TrayConfirmed AndAlso Not cycle.TestStarted AndAlso currentState <> PlcAutomaticTestState.Fault))
             If sortingRequestPending AndAlso Not startSorting AndAlso Not sortingRequestWaitingReported Then
                 Select Case sortingRequestTestStateAtCapture
                     Case PlcR152TestState.TestFaulted
@@ -604,20 +680,12 @@ Public Class PlcAutomaticTestCoordinator
         If reportSortingWait Then ReportAutomaticEventSafely(sortingWaitMessage)
         If startSorting Then
             Dim selection As PendingNgSelection
-            Dim noSortingCycleReady As Boolean
-            Dim noSortingRequestReady As Boolean
             SyncLock stateLock
                 selection = pendingNgSelection
-                noSortingCycleReady = selection Is Nothing AndAlso cycle.TestStarted AndAlso
-                                      cycle.FinalResultPublished AndAlso cycle.R161Written AndAlso
-                                      Not cycle.RequiresNgSorting
-                noSortingRequestReady = selection Is Nothing AndAlso
-                                        sortingRequestTestStateAtCapture = PlcR152TestState.TestCompleted AndAlso
-                                        Not sortingRequestRequiresNgSortingAtCapture
             End SyncLock
             If selection IsNot Nothing Then
                 PublishNgGrades(selection)
-            ElseIf noSortingCycleReady OrElse noSortingRequestReady Then
+            Else
                 SendNoSortingCompletionSignal()
             End If
         End If
@@ -640,7 +708,10 @@ Public Class PlcAutomaticTestCoordinator
             testRequestPending = False
             sortingRequestPending = False
             sortingRequestTestStateAtCapture = PlcR152TestState.NoTestStarted
-            sortingRequestRequiresNgSortingAtCapture = False
+            waitingForIdleInputs = True
+            idleInputWaitMessage = String.Empty
+            pendingNgSelection = Nothing
+            completedTrayWithoutSorting = String.Empty
             trayPreparationInProgress = False
             trayPreparationRecoveryCode = String.Empty
             trayPreparationRetryPending = False
@@ -866,12 +937,14 @@ Public Class PlcAutomaticTestCoordinator
         End SyncLock
         Try
             ReportAutomaticEventSafely("上位机准备写入PLC寄存器 R160=1")
-            plc.WriteR160()
             SyncLock stateLock
+                If stopped OrElse requestGeneration <> writeGeneration Then Return
+                plc.WriteR160()
                 If stopped OrElse requestGeneration <> writeGeneration Then Return
                 trayConfirmationPending = False
                 '只表示本机已发送R160，不表示PLC已回复或托盘已到位。
                 cycle.TrayConfirmed = True
+                If cycle.IsNgPointRetest Then cycle.NgPointFixtureDeadlineUtc = DateTime.UtcNow.AddSeconds(30)
                 trayRequestPending = False
                 manualTrayCodePending = False
                 nextTrayScanRetryAtUtc = DateTime.MinValue
@@ -906,12 +979,14 @@ Public Class PlcAutomaticTestCoordinator
 
     Private Sub BeginInitialTest()
         Dim isManualCycle As Boolean
+        Dim isNgPointRetest As Boolean
         Dim measurementChannels As IReadOnlyList(Of Integer)
         Dim trayCodeSnapshot As String
         Dim initialGeneration As Integer
         SyncLock stateLock
             If stopped OrElse Not cycle.TestStarted OrElse Not cycle.TrayConfirmed OrElse String.IsNullOrWhiteSpace(cycle.TrayCode) Then Return
             isManualCycle = cycle.IsManualCycle
+            isNgPointRetest = cycle.IsNgPointRetest
             measurementChannels = cycle.MeasurementChannels
             trayCodeSnapshot = cycle.TrayCode
             initialGeneration = requestGeneration
@@ -922,7 +997,7 @@ Public Class PlcAutomaticTestCoordinator
         Dim maxRetestRounds As Integer = Math.Max(0, host.GetRetestRoundCount())
         SyncLock stateLock
             If Not IsCurrentTestCycleLocked(initialGeneration, trayCodeSnapshot, isManualCycle, measurementChannels) Then Return
-            cycle.NeedNgRetest = needNgRetest
+            cycle.NeedNgRetest = needNgRetest AndAlso Not isNgPointRetest
             cycle.RequiresNgSorting = requiresNgSorting
             cycle.MaxRetestRounds = maxRetestRounds
             cycle.CurrentRetestRound = 0
@@ -942,6 +1017,7 @@ Public Class PlcAutomaticTestCoordinator
         Dim initialPassDescription As String = If(isManualCycle,
                                                   String.Format("手选{0}个有效通道初次测试", measurementChannels.Count),
                                                   String.Format("{0}个有效通道初次测试", measurementChannels.Count))
+        If isNgPointRetest Then initialPassDescription = String.Format("{0}个NG通道点测", measurementChannels.Count)
         ReportAutomaticEventSafely("收到R151=1，开始" & initialPassDescription)
         If isManualCycle Then
             If Not TryMoveToCurrentManualCycle(initialGeneration, trayCodeSnapshot, measurementChannels,
@@ -955,13 +1031,23 @@ Public Class PlcAutomaticTestCoordinator
             Dim canStart As Func(Of Boolean) = Function() IsCurrentTestCycle(initialGeneration, trayCodeSnapshot, True, measurementChannels)
             Dim completed As Action(Of TestPassResult) =
                 Sub(result)
-                    If IsCurrentTestCycle(initialGeneration, trayCodeSnapshot, True, measurementChannels) Then InitialPassCompleted(result)
+                    If Not IsCurrentTestCycle(initialGeneration, trayCodeSnapshot, True, measurementChannels) Then Return
+                    If isNgPointRetest AndAlso (result Is Nothing OrElse Not result.Completed OrElse
+                       Not result.Results.Select(Function(item) item.ChannelNumber).OrderBy(Function(channel) channel).SequenceEqual(measurementChannels)) Then
+                        TestPassFailed(New InvalidOperationException("NG点测试未返回全部指定通道的结果。"))
+                        Return
+                    End If
+                    InitialPassCompleted(result)
                 End Sub
             Dim failed As Action(Of Exception) =
                 Sub(ex)
                     If IsCurrentTestCycle(initialGeneration, trayCodeSnapshot, True, measurementChannels) Then TestPassFailed(ex)
                 End Sub
-            manualHost.StartManualInitialPass(trayCodeSnapshot, measurementChannels, canStart, completed, failed)
+            If isNgPointRetest Then
+                DirectCast(host, IManualNgPointRetestHost).StartNgPointRetest(trayCodeSnapshot, measurementChannels, canStart, completed, failed)
+            Else
+                manualHost.StartManualInitialPass(trayCodeSnapshot, measurementChannels, canStart, completed, failed)
+            End If
         Else
             host.StartInitialPass(AddressOf InitialPassCompleted, AddressOf TestPassFailed)
         End If
@@ -1022,17 +1108,19 @@ Public Class PlcAutomaticTestCoordinator
 
     Private Sub StartNextRetest()
         Dim channels As List(Of Integer)
+        Dim retestRound As Integer
         SyncLock stateLock
             If cycle.CurrentRetestRound >= cycle.MaxRetestRounds Then
                 FinalizeCycle()
                 Return
             End If
             cycle.CurrentRetestRound += 1
+            retestRound = cycle.CurrentRetestRound
             channels = cycle.CurrentNgChannels.OrderBy(Function(channel) channel).ToList()
         End SyncLock
 
-        MoveTo(PlcAutomaticTestState.AutoRetesting, String.Format("开始第{0}轮NG复测，共{1}个通道", cycle.CurrentRetestRound, channels.Count))
-        host.StartRetestPass(channels, AddressOf RetestPassCompleted, AddressOf TestPassFailed)
+        MoveTo(PlcAutomaticTestState.AutoRetesting, String.Format("第 {0} 轮 NG 复测 · 通道 0/{1}", retestRound, channels.Count))
+        host.StartRetestPass(channels, retestRound, AddressOf RetestPassCompleted, AddressOf TestPassFailed)
     End Sub
 
     Private Sub RetestPassCompleted(ByVal result As TestPassResult)
@@ -1103,17 +1191,21 @@ Public Class PlcAutomaticTestCoordinator
                         Dim ngFrame As String = PlcAutomationProtocol.BuildNgSelectionFrame(channel)
                         Dim ngFrameForLog As String = ngFrame.Replace(ControlChars.Cr, "<CR>").Replace(ControlChars.Lf, "<LF>")
                         ReportAutomaticEventSafely("PLC串口发送NG档位ASCII帧：" & ngFrameForLog)
-                        plc.WriteNgSelection(channel, Sub(response As String)
-                                                          Dim responseForLog As String = response.Replace(ControlChars.Cr, "<CR>").Replace(ControlChars.Lf, "<LF>").Replace(ControlChars.NullChar, "<NUL>")
-                                                          ReportAutomaticEventSafely("PLC串口收到NG档位回传ASCII帧：" & responseForLog)
-                                                      End Sub)
+                        Dim acknowledgement As String = Nothing
+                        SyncLock stateLock
+                            If stopped OrElse Not sortingRequestPending OrElse
+                               Not Object.ReferenceEquals(pendingNgSelection, selection) Then Return
+                            plc.WriteNgSelection(channel, Sub(response) acknowledgement = response)
+                            selection.WrittenChannels.Add(channel)
+                        End SyncLock
+                        If acknowledgement IsNot Nothing Then
+                            Dim responseForLog As String = acknowledgement.Replace(ControlChars.Cr, "<CR>").Replace(ControlChars.Lf, "<LF>").Replace(ControlChars.NullChar, "<NUL>")
+                            ReportAutomaticEventSafely("PLC串口收到NG档位回传ASCII帧：" & responseForLog)
+                        End If
                     Catch ex As Exception
                         ReportAutomaticEventSafely(String.Format("上位机写入PLC寄存器 DT{0}=2失败：{1}", dtAddress, ex.Message))
                         Throw
                     End Try
-                    SyncLock stateLock
-                        selection.WrittenChannels.Add(channel)
-                    End SyncLock
                     ReportAutomaticEventSafely(String.Format("NG档位已写入PLC：DT{0}=2", dtAddress))
                     If channelIndex < channelsToWrite.Count - 1 Then Thread.Sleep(50)
                 Next
@@ -1129,21 +1221,41 @@ Public Class PlcAutomaticTestCoordinator
 
     Private Sub SendTestCompletionSignal()
         Dim blockedByPendingSelection As Boolean
+        Dim writeGeneration As Integer
         SyncLock stateLock
-            If cycle.R161Written OrElse r161WriteInProgress Then Return
-            If cycle.RequiresNgSorting AndAlso pendingNgSelection IsNot Nothing Then
+            If stopped OrElse Not cycle.TrayConfirmed OrElse Not cycle.FinalResultPublished OrElse
+               cycle.R161Written OrElse r161WriteInProgress Then Return
+            writeGeneration = requestGeneration
+            If Not cycle.IsNgPointRetest AndAlso
+               ((cycle.RequiresNgSorting AndAlso pendingNgSelection IsNot Nothing) OrElse
+                (completedTrayWithoutSorting.Length > 0 AndAlso sortingRequestPending AndAlso
+                 sortingRequestTestStateAtCapture = PlcR152TestState.TestCompleted)) Then
                 blockedByPendingSelection = True
             Else
                 r161WriteInProgress = True
             End If
         End SyncLock
         If blockedByPendingSelection Then
-            MoveTo(PlcAutomaticTestState.WaitingR152, "上一托盘NG结果尚未收到R162，暂缓当前托盘R161确认")
+            MoveTo(PlcAutomaticTestState.WaitingR152, "上一托盘分选握手未完成，暂缓当前托盘R161确认")
             Return
         End If
         Try
             ReportAutomaticEventSafely("上位机准备写入PLC寄存器 R161=1")
-            plc.WriteR161()
+            SyncLock stateLock
+                If stopped OrElse writeGeneration <> requestGeneration Then Return
+                plc.WriteR161()
+                cycle.R161Written = True
+                If cycle.RequiresNgSorting OrElse (cycle.IsNgPointRetest AndAlso pendingNgSelection IsNot Nothing) Then
+                    pendingNgSelection = New PendingNgSelection With {
+                        .TrayCode = cycle.TrayCode,
+                        .Channels = New HashSet(Of Integer)(cycle.CurrentNgChannels)
+                    }
+                    completedTrayWithoutSorting = String.Empty
+                Else
+                    completedTrayWithoutSorting = cycle.TrayCode
+                End If
+                cycle.Reset()
+            End SyncLock
         Catch ex As Exception
             ReportAutomaticEventSafely("上位机写入PLC寄存器 R161=1失败：" & ex.Message)
             MoveTo(PlcAutomaticTestState.WaitingR161Ack, "PLC寄存器 R161写入未确认，将重试：" & ex.Message)
@@ -1153,20 +1265,6 @@ Public Class PlcAutomaticTestCoordinator
                 r161WriteInProgress = False
             End SyncLock
         End Try
-        SyncLock stateLock
-            cycle.R161Written = True
-            If sortingRequestPending AndAlso Not cycle.RequiresNgSorting AndAlso
-               sortingRequestTestStateAtCapture = PlcR152TestState.TestInProgress Then
-                sortingRequestTestStateAtCapture = PlcR152TestState.TestCompleted
-            End If
-            If cycle.RequiresNgSorting Then
-                pendingNgSelection = New PendingNgSelection With {
-                    .TrayCode = cycle.TrayCode,
-                    .Channels = New HashSet(Of Integer)(cycle.CurrentNgChannels)
-                }
-            End If
-            cycle.Reset()
-        End SyncLock
         ReportAutomaticEventSafely("测试结果已保存，PLC寄存器 R161=1（已确认）")
         ReportAutomaticEventSafely("测试结果已保存，释放当前托盘上下文，允许开始下一托盘扫码")
         MoveTo(PlcAutomaticTestState.Idle, "测试完成，等待下一托盘R150；上一份NG结果保留至R152")
@@ -1177,24 +1275,24 @@ Public Class PlcAutomaticTestCoordinator
             MoveTo(PlcAutomaticTestState.WaitingR152, "等待NG档位全部写入后发送R162")
             Return
         End If
+        Dim currentTrayInProgress As Boolean
         Try
             ReportAutomaticEventSafely("上位机准备写入PLC寄存器 R162=1")
-            plc.WriteR162()
+            SyncLock stateLock
+                If stopped OrElse Not sortingRequestPending OrElse
+                   Not Object.ReferenceEquals(pendingNgSelection, selection) Then Return
+                plc.WriteR162()
+                sortingRequestPending = False
+                sortingRequestTestStateAtCapture = PlcR152TestState.NoTestStarted
+                sortingRequestWaitingReported = False
+                pendingNgSelection = Nothing
+                currentTrayInProgress = Not String.IsNullOrWhiteSpace(cycle.TrayCode)
+            End SyncLock
         Catch ex As Exception
             ReportAutomaticEventSafely("上位机写入PLC寄存器 R162=1失败：" & ex.Message)
             MoveTo(PlcAutomaticTestState.WaitingR162Ack, "PLC寄存器 R162写入未确认，将重试：" & ex.Message)
             Return
         End Try
-        Dim currentTrayInProgress As Boolean
-        SyncLock stateLock
-            If Not Object.ReferenceEquals(pendingNgSelection, selection) Then Return
-            sortingRequestPending = False
-            sortingRequestTestStateAtCapture = PlcR152TestState.NoTestStarted
-            sortingRequestRequiresNgSortingAtCapture = False
-            sortingRequestWaitingReported = False
-            pendingNgSelection = Nothing
-            currentTrayInProgress = Not String.IsNullOrWhiteSpace(cycle.TrayCode)
-        End SyncLock
         If selection.Channels.Count > 0 Then
             ReportAutomaticEventSafely(String.Format("托盘{0}的NG档位发送完成（{1}个点位），PLC寄存器 R162=1（已确认）", selection.TrayCode, selection.Channels.Count))
         Else
@@ -1206,53 +1304,38 @@ Public Class PlcAutomaticTestCoordinator
     End Sub
 
     Private Sub SendNoSortingCompletionSignal()
+        Dim trayCode As String
+        Dim beforeTest As Boolean
         Try
-            ReportAutomaticEventSafely("当前机型无需NG分选，直接准备写入PLC寄存器 R162=1")
-            plc.WriteR162()
+            SyncLock stateLock
+                If stopped OrElse Not sortingRequestPending OrElse
+                   pendingNgSelection IsNot Nothing OrElse
+                   sortingRequestTestStateAtCapture = PlcR152TestState.TestFaulted Then Return
+                beforeTest = sortingRequestTestStateAtCapture = PlcR152TestState.NoTestStarted AndAlso
+                             cycle.TrayConfirmed AndAlso Not cycle.TestStarted AndAlso currentState <> PlcAutomaticTestState.Fault
+                If Not beforeTest AndAlso completedTrayWithoutSorting.Length = 0 Then Return
+                trayCode = If(beforeTest, cycle.TrayCode, completedTrayWithoutSorting)
+                plc.WriteR162()
+                If beforeTest Then
+                    testRequestPending = False
+                    currentState = PlcAutomaticTestState.WaitingFixturePressed
+                Else
+                    completedTrayWithoutSorting = String.Empty
+                End If
+                sortingRequestPending = False
+                sortingRequestTestStateAtCapture = PlcR152TestState.NoTestStarted
+                sortingRequestWaitingReported = False
+            End SyncLock
         Catch ex As Exception
             ReportAutomaticEventSafely("上位机写入PLC寄存器 R162=1失败：" & ex.Message)
             MoveTo(PlcAutomaticTestState.WaitingR162Ack, "PLC寄存器 R162写入未确认，将重试：" & ex.Message)
             Return
         End Try
-        SyncLock stateLock
-            sortingRequestPending = False
-            sortingRequestTestStateAtCapture = PlcR152TestState.NoTestStarted
-            sortingRequestRequiresNgSortingAtCapture = False
-            sortingRequestWaitingReported = False
-        End SyncLock
-        ReportAutomaticEventSafely("当前机型无分选要求，PLC寄存器 R162=1（已确认）")
-    End Sub
-
-    Private Sub SendEarlySortingCompletionSignal()
-        SyncLock stateLock
-            If Not sortingRequestPending OrElse
-               sortingRequestTestStateAtCapture <> PlcR152TestState.NoTestStarted Then Return
-        End SyncLock
-
-        Try
-            ReportAutomaticEventSafely("测试尚未开始，跳过R152分选请求并准备直接写入PLC寄存器 R162=1")
-            plc.WriteR162()
-        Catch ex As Exception
-            ReportAutomaticEventSafely("上位机写入PLC寄存器 R162=1失败：" & ex.Message)
-            MoveTo(PlcAutomaticTestState.WaitingR162Ack, "R162确认失败，将重试：" & ex.Message)
-            Return
-        End Try
-
-        Dim waitForR151 As Boolean
-        SyncLock stateLock
-            If sortingRequestPending AndAlso
-               sortingRequestTestStateAtCapture = PlcR152TestState.NoTestStarted Then
-                sortingRequestPending = False
-                sortingRequestTestStateAtCapture = PlcR152TestState.NoTestStarted
-                sortingRequestRequiresNgSortingAtCapture = False
-                sortingRequestWaitingReported = False
-            End If
-            waitForR151 = cycle.TrayConfirmed AndAlso Not cycle.TestStarted
-        End SyncLock
-
-        ReportAutomaticEventSafely("测试未启动，R152分选请求已跳过，PLC寄存器 R162=1（已确认）")
-        If waitForR151 Then
-            MoveTo(PlcAutomaticTestState.WaitingFixturePressed, "R152请求已确认，继续等待R151测试请求")
+        If beforeTest Then
+            ReportAutomaticEventSafely("托盘" & trayCode & "尚未测试，无档位，R162=1（已确认），等待新的R151")
+            host.ReportAutomaticStatus("分选握手完成，等待新的R151测试请求")
+        Else
+            ReportAutomaticEventSafely("托盘" & trayCode & "无需NG分选，PLC寄存器 R162=1（已确认）")
         End If
     End Sub
 
@@ -1265,7 +1348,8 @@ Public Class PlcAutomaticTestCoordinator
                 testRequestPending = False
                 sortingRequestPending = False
                 sortingRequestTestStateAtCapture = PlcR152TestState.NoTestStarted
-                sortingRequestRequiresNgSortingAtCapture = False
+                waitingForIdleInputs = True
+                idleInputWaitMessage = String.Empty
                 trayPreparationInProgress = False
                 manualTrayCodePending = False
                 trayRequestBlockedReason = String.Empty

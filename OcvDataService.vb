@@ -53,6 +53,7 @@ Public Class OcvDataService
                         End While
                     End Using
                 End Using
+                VerifyResultSaveSchema(connection)
             End Using
 
             result.IsSuccess = result.Items.Count > 0 AndAlso result.Items.All(Function(item) item.IsOk)
@@ -64,6 +65,27 @@ Public Class OcvDataService
 
         Return result
     End Function
+
+    Public Sub VerifyResultSaveSchema()
+        Using connection As New SqlConnection(connectionString)
+            connection.Open()
+            VerifyResultSaveSchema(connection)
+        End Using
+    End Sub
+
+    Private Shared Sub VerifyResultSaveSchema(connection As SqlConnection)
+        Const sql As String =
+            "SELECT COUNT(*) FROM sys.parameters " &
+            "WHERE object_id = OBJECT_ID(N'dbo.usp_SaveTestResults', N'P') " &
+            "AND name = N'@StageTestTime';"
+        Using command As New SqlCommand(sql, connection)
+            command.CommandTimeout = 5
+            If Convert.ToInt32(command.ExecuteScalar()) = 0 Then
+                Throw New InvalidOperationException(
+                    "OCV_DATA 的 dbo.usp_SaveTestResults 缺少 @StageTestTime 参数。请核对数据库实例，并应用 018_cell_ocv_summary.sql 升级后再测试。")
+            End If
+        End Using
+    End Sub
 
     Public Function RegisterTray(ByVal trayCode As String,
                                  Optional ByVal sourceType As String = "UpperComputer",
@@ -267,40 +289,18 @@ Public Class OcvDataService
         End Using
     End Function
 
-    Public Function GetTrayLatestStageResults(ByVal trayCode As String,
-                                              Optional ByVal ocvStageCode As String = Nothing,
-                                              Optional ByVal debugMode As Boolean = False) As DataTable
+    Public Function GetTrayResultsByDate(ByVal trayCode As String,
+                                         ByVal startTime As DateTime,
+                                         ByVal endTime As DateTime,
+                                         ByVal ocvStageCode As String,
+                                         ByVal debugMode As Boolean) As DataTable
         Using connection As New SqlConnection(connectionString)
             connection.Open()
-            Using command As SqlCommand = CreateStoredProcedureCommand(connection, "dbo.usp_GetTrayLatestStageResults")
+            Using command As SqlCommand = CreateStoredProcedureCommand(connection, "dbo.usp_GetTrayResultsByDate")
                 AddParameter(command, "@TrayCode", SqlDbType.NVarChar, 100, trayCode)
                 AddParameter(command, "@OcvStageCode", SqlDbType.NVarChar, 20, ocvStageCode)
-                command.Parameters.Add("@DebugMode", SqlDbType.Bit).Value = debugMode
-                Return ExecuteDataTable(command)
-            End Using
-        End Using
-    End Function
-
-    Public Function GetTrayListByDate(ByVal startTime As DateTime,
-                                      ByVal endTime As DateTime,
-                                      Optional ByVal ocvStageCode As String = Nothing,
-                                      Optional ByVal debugMode As Boolean = False) As DataTable
-        Dim sql As String =
-            "SELECT DISTINCT TrayCode " &
-            "FROM dbo.vw_CellTestSummary " &
-            "WHERE ResultCreatedAt >= @StartTime AND ResultCreatedAt < @EndTime " &
-            "AND (@OcvStageCode IS NULL OR OcvStage = @OcvStageCode) " &
-            "AND ((@DebugMode = 1 AND TestType = N'Debug') OR (@DebugMode = 0 AND TestType <> N'Debug')) " &
-            "ORDER BY TrayCode"
-
-        Using connection As New SqlConnection(connectionString)
-            connection.Open()
-            Using command As New SqlCommand(sql, connection)
-                command.CommandType = CommandType.Text
-                command.CommandTimeout = 30
                 command.Parameters.Add("@StartTime", SqlDbType.DateTime2).Value = startTime
                 command.Parameters.Add("@EndTime", SqlDbType.DateTime2).Value = endTime
-                AddParameter(command, "@OcvStageCode", SqlDbType.NVarChar, 20, ocvStageCode)
                 command.Parameters.Add("@DebugMode", SqlDbType.Bit).Value = debugMode
                 Return ExecuteDataTable(command)
             End Using

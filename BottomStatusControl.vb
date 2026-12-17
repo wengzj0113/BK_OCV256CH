@@ -8,6 +8,21 @@ Public Class BottomStatusControl
         InitializeComponent()
     End Sub
 
+    Public Sub SetRetestStatus(message As String)
+        Dim text As String = If(message, String.Empty)
+        If String.Equals(retestLabel.Text, text, StringComparison.Ordinal) Then Return
+
+        retestLabel.Text = text
+        Dim row As RowStyle = statusLayout.RowStyles(0)
+        Dim previousHeight As Integer = CInt(row.Height)
+        Dim nextHeight As Integer = If(text.Length = 0, 0, retestLabel.Font.Height + 8)
+        If previousHeight <> nextHeight Then
+            row.Height = nextHeight
+            retestLabel.Visible = nextHeight > 0
+            Height += nextHeight - previousHeight
+        End If
+    End Sub
+
     Public Sub UpdateStatus(ByVal station As String, ByVal controlBoard As String, ByVal plc As String, ByVal voltageMeter As String, ByVal resistanceMeter As String, ByVal database As String, ByVal mes As String, ByVal userName As String, ByVal timestamp As DateTime)
         stationLabel.Text = FormatStatus("工位", station)
         controlBoardLabel.Text = FormatStatus("控制模块", controlBoard)
